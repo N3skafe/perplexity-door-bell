@@ -13,7 +13,8 @@
   },
   "anchor": {
     "control_type": "Edit",
-    "automation_id": "ask-input"
+    "automation_id": "ask-input",
+    "class_contains": "composer-editable"
   },
   "idle_submit": {
     "control_type": "Button",
@@ -34,5 +35,5 @@
   ],
   "completion_distinct_from_cancel": false,
   "sound_on_stop_disappear": true,
-  "notes": "생성 중에는 화면 안의 버튼 이름 '응답 중지(Esc)'가 보였다. 그 버튼이 보였다가 사라지면 취소나 오류로 멈춘 경우에도 소리와 팝업으로 한 번 알린다. 앱을 끄면 알리지 않고, 다시 켜지면 프로세스, 창 종류, 제목, 입력란으로 새 창을 찾는다. 소리 파일과 팝업 설정은 이 프로그램을 다시 켜도 유지된다."
+  "notes": "생성 중에는 화면 안의 버튼 이름 '응답 중지(Esc)'가 보였다. 그 버튼이 보였다가 사라지면 취소나 오류로 멈춘 경우에도 소리와 팝업으로 한 번 알린다. 앱을 끄면 알리지 않고, 다시 켜지면 프로세스, 창 종류, 제목, 입력란으로 새 창을 찾는다. ask-input이 없으면 화면에 보이는 입력란 중 클래스에 composer-editable이 하나 있는 것을 쓴다. 소리 파일과 팝업 설정은 이 프로그램을 다시 켜도 유지된다."
 }

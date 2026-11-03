@@ -92,10 +92,16 @@ class App:
         self.sound_var = tk.StringVar(value=str(self.config.get("sound_file") or ""))
         self.popup_var = tk.BooleanVar(value=bool(self.config.get("popup_enabled")))
         self.language_var = tk.StringVar(value=i18n.label_for(self.config.get("language")))
+        self._status_key: str | None = None
+        self._last_obs: dict | None = None
+        self._last_result: dict | None = None
+        self._last_rebound = False
+        self._hint_key: str | None = None
+        self._drain_after: str | None = None
         self._build()
         self._apply_language()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
-        self.root.after(100, self._drain)
+        self._schedule_drain()
         if auto_start:
             self.start()
 
@@ -119,8 +125,9 @@ class App:
             width=18,
         )
         self.language_box.pack(anchor="w", pady=(2, 10))
+        self.language_box.current(self._index_for_code(self._lang()))
         self.language_box.bind("<<ComboboxSelected>>", self._on_language)
-        self._style_language_list()
+        self._install_language_list()
         self.status_heading = ttk.Label(outer)
         self.status_heading.pack(anchor="w")
         self.status_label = ttk.Label(outer, textvariable=self.status_var, wraplength=480)
@@ -152,8 +159,7 @@ class App:
         body = (family, 10)
         title = (family, 16, "bold")
         heading = (family, 10, "bold")
-        self.root.title(i18n.text(lang, "app_title"))
-        self._style_language_list()
+        self.root.title(f"{i18n.text(lang, 'app_title')} {paths.APP_VERSION}")
         self.title_label.configure(text=i18n.text(lang, "app_title"), font=title)
         self.intro_label.configure(text=i18n.text(lang, "intro"), font=body)
         self.language_heading.configure(text=i18n.text(lang, "language_heading"), font=heading)
@@ -166,18 +172,54 @@ class App:
         self.preview_button.configure(text=i18n.text(lang, "preview"))
         self.popup_check.configure(text=i18n.text(lang, "popup_check"))
         self.hint_label.configure(font=body)
-        if not self.status_var.get():
-            self.status_var.set(i18n.text(lang, "preparing"))
-        if not self.hint_var.get():
-            self.hint_var.set(i18n.text(lang, "hint_saved"))
+        self.status_var.set(self._render_status())
+        if not self._hint_key:
+            self._hint_key = "hint_saved"
+        self.hint_var.set(i18n.text(lang, self._hint_key))
 
-    def _style_language_list(self) -> None:
+    def _index_for_code(self, code: str) -> int:
+        for index, (item, _label) in enumerate(i18n.LANGUAGES):
+            if item == code:
+                return index
+        return 0
+
+    def _render_status(self) -> str:
+        lang = self._lang()
+        if self._status_key:
+            return i18n.text(lang, self._status_key)
+        if self._last_obs is None:
+            return i18n.text(lang, "preparing")
+        text = _status_text(self._last_obs, self._last_result or {}, lang)
+        if self._last_rebound:
+            text += " · " + i18n.text(lang, "rebound")
+        return text
+
+    def _show_status_key(self, key: str) -> None:
+        self._status_key = key
+        self.status_var.set(i18n.text(self._lang(), key))
+
+    def _show_observation(self, obs: dict, result: dict, rebound: bool) -> None:
+        self._last_obs = obs
+        self._last_result = result
+        self._last_rebound = rebound
+        self._status_key = None
+        self.status_var.set(self._render_status())
+
+    def _set_hint(self, key: str) -> None:
+        self._hint_key = key
+        self.hint_var.set(i18n.text(self._lang(), key))
+
+    def _language_list_path(self) -> str:
+        popdown = self.language_box.tk.call("ttk::combobox::PopdownWindow", self.language_box)
+        return f"{popdown}.f.l"
+
+    def _install_language_list(self) -> None:
+        """목록을 열기 전에 한 번만 글꼴을 두고, 이 목록의 선택만 값으로 확정한다."""
         family = _list_font_family()
         style = ttk.Style(self.root)
         style.configure("Lang.TCombobox", font=(family, 11))
         self.language_box.configure(style="Lang.TCombobox")
-        popdown = self.language_box.tk.call("ttk::combobox::PopdownWindow", self.language_box)
-        listbox = f"{popdown}.f.l"
+        listbox = self._language_list_path()
         self.language_box.tk.call(
             listbox,
             "configure",
@@ -192,15 +234,61 @@ class App:
             "-selectbackground",
             "#d6e8f8",
         )
+        # 이 목록만 Windows FocusOut의 LBCancel보다 먼저 멈추게 한다.
+        # 바인딩은 위젯 태그라 ComboboxListbox보다 먼저 실행되고, break면 거기서 끝난다.
+        keep = self.root.register(self._keep_language_list_selection)
+        choose = self.root.register(self._choose_language_index)
+        self.language_box.tk.call(
+            "bind",
+            listbox,
+            "<FocusOut>",
+            'if {"[' + keep + ']" == "break"} break',
+        )
+        self.language_box.tk.call(
+            "bind",
+            listbox,
+            "<ButtonRelease-1>",
+            "if {[llength [%W curselection]] == 1} {"
+            + choose
+            + " [lindex [%W curselection] 0]}",
+        )
+
+    def _keep_language_list_selection(self) -> str:
+        return "break"
+
+    def _choose_language_index(self, index) -> None:
+        try:
+            chosen = int(index)
+        except (TypeError, ValueError):
+            return
+        if chosen < 0 or chosen >= len(i18n.LANGUAGES):
+            return
+        try:
+            self.language_box.current(chosen)
+        except tk.TclError:
+            return
+        self.root.after_idle(self._commit_language)
 
     def _on_language(self, _event=None) -> None:
+        self.root.after_idle(self._commit_language)
+
+    def _commit_language(self) -> None:
+        try:
+            if not self.language_box.winfo_exists():
+                return
+            index = int(self.language_box.current())
+        except (tk.TclError, TypeError, ValueError):
+            return
+        if index < 0 or index >= len(i18n.LANGUAGES):
+            return
+        code = i18n.LANGUAGES[index][0]
         self._write_settings(
             str(self.config.get("sound_file") or ""),
             bool(self.popup_var.get()),
-            i18n.code_from_label(self.language_var.get()),
+            code,
         )
+        self._hint_key = "language_saved"
         self._apply_language()
-        self.hint_var.set(i18n.text(self._lang(), "language_saved"))
 
     def _sync_buttons(self) -> None:
         running = self.thread is not None and self.thread.is_alive()
@@ -214,7 +302,7 @@ class App:
         self.tracker = monitor.Tracker(self.config, self._enqueue_alert)
         self.thread = threading.Thread(target=self._loop, name="doorbell-watch", daemon=True)
         self.thread.start()
-        self.status_var.set(i18n.text(self._lang(), "watching"))
+        self._show_status_key("watching")
         self._sync_buttons()
 
     def stop(self) -> None:
@@ -222,15 +310,27 @@ class App:
         thread = self.thread
         if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
             thread.join(timeout=3)
-        self.status_var.set(i18n.text(self._lang(), "stopped"))
+        self._show_status_key("stopped")
         self._sync_buttons()
 
     def close(self) -> None:
         self.stop_event.set()
         try:
+            if self._drain_after is not None:
+                self.root.after_cancel(self._drain_after)
+                self._drain_after = None
+        except tk.TclError:
+            pass
+        try:
             self.root.destroy()
         except tk.TclError:
             pass
+
+    def _schedule_drain(self) -> None:
+        try:
+            self._drain_after = self.root.after(100, self._drain)
+        except tk.TclError:
+            self._drain_after = None
 
     def browse(self) -> None:
         lang = self._lang()
@@ -244,22 +344,20 @@ class App:
         path = Path(selected)
         error = notify.validate_wav(path)
         if error:
-            self.hint_var.set(i18n.text(lang, error))
+            self._set_hint(error)
             return
         stored = _stored_sound(path)
         self._write_settings(stored, bool(self.popup_var.get()), self._lang())
         self.sound_var.set(stored)
-        self.hint_var.set(i18n.text(self._lang(), "sound_saved"))
+        self._set_hint("sound_saved")
 
     def preview(self) -> None:
-        lang = self._lang()
         error = notify.play_wav(notify.resolve_sound_file(str(self.config.get("sound_file") or "")))
-        self.hint_var.set(i18n.text(lang, error) if error else i18n.text(lang, "preview_ok"))
+        self._set_hint(error or "preview_ok")
 
     def _save_popup(self) -> None:
         self._write_settings(str(self.config.get("sound_file") or ""), bool(self.popup_var.get()), self._lang())
-        key = "popup_on" if self.popup_var.get() else "popup_off"
-        self.hint_var.set(i18n.text(self._lang(), key))
+        self._set_hint("popup_on" if self.popup_var.get() else "popup_off")
 
     def _write_settings(self, sound_file: str, popup_enabled: bool, language: str | None = None) -> None:
         chosen = self._lang() if language is None else i18n.normalize(language)
@@ -278,7 +376,7 @@ class App:
 
     def _loop(self) -> None:
         if not inspect_ui.init_uia():
-            self.queue.put(("status", i18n.text(self._lang(), "uia_failed")))
+            self.queue.put(("status_key", "uia_failed"))
             return
         cached = None
         seen = None
@@ -287,25 +385,23 @@ class App:
             try:
                 with monitor.ALERT_LOCK:
                     monitor.refresh_alert_settings(self.path, self.config)
-                    language = str(self.config.get("language") or "ko")
                 obs, cached = monitor.follow_window(self.config, None, cached, monitor.select_window)
             except Exception:
-                language = str(self.config.get("language") or "ko")
                 obs = {"status": "read_failed", "buttons": [], "window": {}}
             tracker = self.tracker
             if tracker is None:
                 return
             result = tracker.update(obs, started)
             hwnd = (obs.get("window") or {}).get("hwnd")
-            text = _status_text(obs, result, language)
-            if obs.get("status") == "ok" and not (obs.get("window") or {}).get("is_iconic"):
+            iconic = bool((obs.get("window") or {}).get("is_iconic"))
+            rebound = False
+            if obs.get("status") == "ok" and not iconic:
                 if seen not in (None, hwnd) and hwnd:
-                    text += " · " + i18n.text(language, "rebound")
-            if obs.get("status") == "ok" and not (obs.get("window") or {}).get("is_iconic"):
+                    rebound = True
                 seen = hwnd
             elif obs.get("status") in {"window_missing", "ambiguous_window"}:
                 seen = None
-            self.queue.put(("status", text))
+            self.queue.put(("status", obs, result, rebound))
             remaining = float(self.config.get("poll_interval_sec") or 0.5) - (time.monotonic() - started)
             deadline = time.monotonic() + max(0.0, remaining)
             while time.monotonic() < deadline:
@@ -319,7 +415,10 @@ class App:
                 item = self.queue.get_nowait()
                 kind = item[0]
                 if kind == "status":
-                    self.status_var.set(item[1])
+                    _kind, obs, result, rebound = item
+                    self._show_observation(obs, result, bool(rebound))
+                elif kind == "status_key":
+                    self._show_status_key(str(item[1]))
                 elif kind == "alert":
                     _token, sound_file, popup, language = item
                     error = notify.play_wav(notify.resolve_sound_file(sound_file))
@@ -328,16 +427,10 @@ class App:
                             notify.open_popup(self.root, language=language, font_family=_font_family(language))
                         except tk.TclError:
                             error = error or "popup_failed"
-                    if error:
-                        self.hint_var.set(i18n.text(language, error))
-                    else:
-                        self.hint_var.set(i18n.text(language, "alert_sent"))
+                    self._set_hint(error or "alert_sent")
         except queue.Empty:
             pass
-        try:
-            self.root.after(100, self._drain)
-        except tk.TclError:
-            pass
+        self._schedule_drain()
 
 
 def _stored_sound(path: Path) -> str:

@@ -44,6 +44,10 @@ def load_config(path: Path) -> dict:
         raise ValueError("설정에 검사로 확인된 창 또는 버튼 속성이 없다.")
     if "enabled" not in idle or "legacy_unavailable" not in idle:
         raise ValueError("제출 버튼의 활성 상태가 설정에 없다.")
+    if "class_contains" not in anchor:
+        anchor["class_contains"] = ""
+    elif not isinstance(anchor.get("class_contains"), str):
+        raise ValueError("입력란 클래스 토큰이 문자열이 아니다.")
     data.setdefault("generating_names", [])
     data.setdefault("observed_composer_button_names", [])
     data.setdefault("completion_distinct_from_cancel", False)
@@ -437,6 +441,138 @@ def _read_stop_buttons(root, base: dict, names: list[str]) -> dict:
     return base
 
 
+def _pick_anchor_source(id_count: int, class_count: int | None) -> str:
+    """식별자가 하나면 그 입력란을 쓴다. 없으면 클래스 토큰이 화면에 하나일 때만 쓴다."""
+    if id_count == 1:
+        return "id"
+    if id_count > 1:
+        return "ambiguous"
+    if id_count != 0:
+        return "read_failed"
+    if class_count == 1:
+        return "class"
+    if class_count is None or class_count == 0:
+        return "missing"
+    if class_count > 1:
+        return "ambiguous"
+    return "read_failed"
+
+
+def _find_descendants(root, condition) -> list | None:
+    from pywinauto.uia_defines import IUIA
+
+    iuia = IUIA()
+    try:
+        found = root.FindAll(iuia.tree_scope["descendants"], condition)
+        count = 0 if found is None else int(found.Length)
+    except Exception:
+        return None
+    elements = []
+    for index in range(count):
+        try:
+            elements.append(found.GetElement(index))
+        except Exception:
+            return None
+    return elements
+
+
+def _control_type_id(name: str) -> int | None:
+    from pywinauto.uia_defines import IUIA
+
+    for type_id, label in IUIA().known_control_type_ids.items():
+        if label == name:
+            return int(type_id)
+    return None
+
+
+def _class_name(element) -> str | None:
+    try:
+        value = element.CurrentClassName
+    except Exception:
+        return None
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _offscreen(element) -> bool | None:
+    try:
+        raw = element.CurrentIsOffscreen
+    except Exception:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    return None
+
+
+def _elements_with_class(root, control_type: str, token: str) -> list | None:
+    from pywinauto.uia_defines import IUIA
+
+    type_id = _control_type_id(control_type)
+    if type_id is None or not token:
+        return None
+    iuia = IUIA()
+    try:
+        condition = iuia.iuia.CreatePropertyCondition(
+            iuia.UIA_dll.UIA_ControlTypePropertyId,
+            type_id,
+        )
+    except Exception:
+        return None
+    elements = _find_descendants(root, condition)
+    if elements is None:
+        return None
+    matches = []
+    for element in elements:
+        if _control_type(element) != control_type:
+            return None
+        class_name = _class_name(element)
+        offscreen = _offscreen(element)
+        if class_name is None or offscreen is None:
+            return None
+        if offscreen or token not in class_name:
+            continue
+        matches.append(element)
+    return matches
+
+
+def _locate_anchor(root, config) -> tuple[object | None, str | None]:
+    from pywinauto.uia_defines import IUIA
+
+    anchor_config = config["anchor"]
+    iuia = IUIA()
+    try:
+        condition = iuia.iuia.CreatePropertyCondition(
+            iuia.UIA_dll.UIA_AutomationIdPropertyId,
+            anchor_config["automation_id"],
+        )
+    except Exception:
+        return None, "read_failed"
+    by_id = _find_descendants(root, condition)
+    if by_id is None:
+        return None, "read_failed"
+    token = str(anchor_config.get("class_contains") or "")
+    by_class = None
+    class_count = None
+    if len(by_id) == 0 and token:
+        by_class = _elements_with_class(root, anchor_config["control_type"], token)
+        if by_class is None:
+            return None, "read_failed"
+        class_count = len(by_class)
+    choice = _pick_anchor_source(len(by_id), class_count)
+    if choice == "id":
+        return by_id[0], None
+    if choice == "class" and by_class is not None:
+        return by_class[0], None
+    if choice == "ambiguous":
+        return None, "anchor_ambiguous"
+    if choice == "missing":
+        return None, "anchor_missing"
+    return None, "read_failed"
+
+
 def read_composer(hwnd: int, config: dict) -> dict:
     flags = _flags(hwnd)
     base = {"status": "read_failed", "buttons": [], "window": flags}
@@ -451,27 +587,13 @@ def read_composer(hwnd: int, config: dict) -> dict:
         from pywinauto.uia_element_info import UIAElementInfo
 
         root = UIAElementInfo(hwnd).element
-        iuia = IUIA()
-        condition = iuia.iuia.CreatePropertyCondition(
-            iuia.UIA_dll.UIA_AutomationIdPropertyId,
-            config["anchor"]["automation_id"],
-        )
-        found = root.FindAll(iuia.tree_scope["descendants"], condition)
-        count = 0 if found is None else int(found.Length)
         flags["window_visual_state"] = _visual_state(root)
+        anchor, failure = _locate_anchor(root, config)
     except Exception:
         base["status"] = "read_failed"
         return base
-    if count == 0:
-        base["status"] = "anchor_missing"
-        return base
-    if count != 1:
-        base["status"] = "anchor_ambiguous"
-        return base
-    try:
-        anchor = found.GetElement(0)
-    except Exception:
-        base["status"] = "read_failed"
+    if failure or anchor is None:
+        base["status"] = failure or "read_failed"
         return base
     if _control_type(anchor) != config["anchor"]["control_type"]:
         base["status"] = "anchor_missing"
@@ -1014,6 +1136,27 @@ def self_test() -> int:
         path.write_text("{", encoding="utf-8")
         refresh_alert_settings(path, live)
         check("reload-keeps-previous-on-corrupt", live["sound_file"] == "b.wav" and live["popup_enabled"] is False)
+        installed = Path(folder) / "installed.json"
+        bundled = Path(folder) / "bundled.json"
+        installed.write_text(
+            json.dumps({"sound_file": "custom.wav", "anchor": {"automation_id": "ask-input"}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        bundled.write_text(
+            json.dumps({"sound_file": "sounds/done.wav", "anchor": {"automation_id": "other", "class_contains": "composer-editable"}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        paths._fill_missing_class_token(installed, bundled)
+        upgraded = json.loads(installed.read_text(encoding="utf-8"))
+        check(
+            "upgrade-adds-class-token",
+            upgraded["sound_file"] == "custom.wav"
+            and upgraded["anchor"]["automation_id"] == "ask-input"
+            and upgraded["anchor"]["class_contains"] == "composer-editable",
+        )
+        paths._fill_missing_class_token(installed, bundled)
+        again = json.loads(installed.read_text(encoding="utf-8"))
+        check("upgrade-keeps-existing-token", again == upgraded)
 
     wav_error = notify.validate_wav(Path("not-a-sound.txt"))
     check("reject-non-wav", wav_error == "not_wav")
@@ -1025,7 +1168,15 @@ def self_test() -> int:
     check("default-wav", notify.validate_wav(notify.DEFAULT_SOUND) is None)
 
     real = load_config(CONFIG_PATH)
+    check("anchor-id-wins", _pick_anchor_source(1, None) == "id")
+    check("anchor-id-ambiguous", _pick_anchor_source(2, None) == "ambiguous")
+    check("anchor-class-fallback", _pick_anchor_source(0, 1) == "class")
+    check("anchor-class-ambiguous", _pick_anchor_source(0, 2) == "ambiguous")
+    check("anchor-both-missing", _pick_anchor_source(0, 0) == "missing")
+    check("anchor-no-class-fallback", _pick_anchor_source(0, None) == "missing")
     check("real-config-has-anchor", real["anchor"]["automation_id"] == "ask-input")
+    check("real-config-class-token", real["anchor"]["class_contains"] == "composer-editable")
+    check("app-version", paths.APP_VERSION == "1.1.1")
     check("real-config-armed", will_play_sound(real) is True)
     check("real-config-stop-name", real["generating_names"] == ["응답 중지(Esc)"])
     check("real-config-sounds-on-disappear", real["sound_on_stop_disappear"] is True)
