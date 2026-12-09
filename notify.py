@@ -144,6 +144,27 @@ def toplevel_hwnd(widget) -> int:
     return ancestor or raw
 
 
+def apply_popup_language(root, language: str = "ko", font_family: str | None = None) -> None:
+    """이미 떠 있는 알림 창의 제목, 문장, 버튼을 그 언어로 다시 그린다."""
+    import tkinter as tk
+
+    win = getattr(root, "_doorbell_popup", None)
+    parts = getattr(win, "_doorbell_popup_parts", None)
+    if win is None or not parts:
+        return
+    try:
+        if not win.winfo_exists():
+            return
+        lang = i18n.normalize(language)
+        family = font_family or "Segoe UI"
+        win.title(i18n.text(lang, "popup_title"))
+        parts["message"].configure(text=i18n.text(lang, "popup_message"), font=(family, 14, "bold"))
+        parts["detail"].configure(text=i18n.text(lang, "popup_detail"), font=(family, 10))
+        parts["close"].configure(text=i18n.text(lang, "popup_close"))
+    except tk.TclError:
+        return
+
+
 def open_popup(root, auto_close_ms: int = 8000, language: str = "ko", font_family: str = "Segoe UI"):
     """이 프로그램의 알림 창을 띄운다. 다른 앱의 창 번호는 받지 않는다."""
     import tkinter as tk
@@ -159,14 +180,13 @@ def open_popup(root, auto_close_ms: int = 8000, language: str = "ko", font_famil
     win = tk.Toplevel(root)
     root._doorbell_popup = win
     win.withdraw()
-    win.title(i18n.text(language, "popup_title"))
     win.resizable(False, False)
     frame = ttk.Frame(win, padding=16)
     frame.grid(sticky="nsew")
-    ttk.Label(frame, text=i18n.text(language, "popup_message"), font=(font_family, 14, "bold")).grid(sticky="w")
-    ttk.Label(frame, text=i18n.text(language, "popup_detail"), font=(font_family, 10), wraplength=300).grid(
-        sticky="w", pady=(8, 14)
-    )
+    message = ttk.Label(frame)
+    message.grid(sticky="w")
+    detail = ttk.Label(frame, wraplength=300)
+    detail.grid(sticky="w", pady=(8, 14))
 
     def close() -> None:
         if getattr(root, "_doorbell_popup", None) is win:
@@ -176,11 +196,13 @@ def open_popup(root, auto_close_ms: int = 8000, language: str = "ko", font_famil
         except tk.TclError:
             pass
 
-    button = ttk.Button(frame, text=i18n.text(language, "popup_close"), command=close)
+    button = ttk.Button(frame, command=close)
     button.grid(sticky="e")
+    win._doorbell_popup_parts = {"message": message, "detail": detail, "close": button}
     win.protocol("WM_DELETE_WINDOW", close)
     win.bind("<Escape>", lambda _event: close())
     win.bind("<Return>", lambda _event: close())
+    apply_popup_language(root, language, font_family)
     win.update_idletasks()
     width = max(win.winfo_width(), 320)
     height = max(win.winfo_height(), 140)

@@ -236,8 +236,13 @@ def label_for(code: str | None) -> str:
     return "한국어"
 
 
-def code_from_label(label: str) -> str:
+def known_code(label: str | None) -> str | None:
+    """표시 문자열과 완전히 같을 때만 언어 코드를 돌려준다."""
     for code, item in LANGUAGES:
         if item == label:
             return code
-    return "ko"
+    return None
+
+
+def code_from_label(label: str) -> str:
+    return known_code(label) or "ko"

@@ -97,9 +97,15 @@ class App:
         self._last_result: dict | None = None
         self._last_rebound = False
         self._hint_key: str | None = None
+        self._applied_code: str | None = None
+        self._queued_language: str | None = None
+        self._in_language_commit = False
         self._drain_after: str | None = None
         self._build()
         self._apply_language()
+        # 표시 값이 바뀌는 순간 언어를 적용한다. 목록 클릭은 current()를 비워 둔 채
+        # 글자만 바꿀 수 있어서, 인덱스를 나중에 다시 읽으면 한국어로 남는다.
+        self.language_var.trace_add("write", self._on_language_var)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self._schedule_drain()
         if auto_start:
@@ -176,6 +182,8 @@ class App:
         if not self._hint_key:
             self._hint_key = "hint_saved"
         self.hint_var.set(i18n.text(lang, self._hint_key))
+        self._applied_code = lang
+        notify.apply_popup_language(self.root, lang, family)
 
     def _index_for_code(self, code: str) -> int:
         for index, (item, _label) in enumerate(i18n.LANGUAGES):
@@ -252,43 +260,90 @@ class App:
             + choose
             + " [lindex [%W curselection] 0]}",
         )
+        press = self.root.register(self._on_language_list_y)
+        self.language_box.tk.call("bind", listbox, "<ButtonPress-1>", press + " %y")
 
     def _keep_language_list_selection(self) -> str:
         return "break"
 
+    def _on_language_list_y(self, y) -> None:
+        try:
+            point = int(float(y))
+            chosen = int(self.language_box.tk.call(self._language_list_path(), "nearest", point))
+        except (tk.TclError, TypeError, ValueError):
+            return
+        self._choose_language_index(chosen)
+
     def _choose_language_index(self, index) -> None:
         try:
-            chosen = int(index)
+            chosen = int(str(index).split()[0])
         except (TypeError, ValueError):
             return
         if chosen < 0 or chosen >= len(i18n.LANGUAGES):
             return
+        code = i18n.LANGUAGES[chosen][0]
         try:
-            self.language_box.current(chosen)
-        except tk.TclError:
+            if int(self.language_box.current()) != chosen:
+                self.language_box.current(chosen)
+        except (tk.TclError, TypeError, ValueError):
+            if self.language_var.get() != i18n.label_for(code):
+                self.language_var.set(i18n.label_for(code))
+        self._commit_code(code)
+
+    def _on_language_var(self, *_args) -> None:
+        code = i18n.known_code(self.language_var.get())
+        if code is None:
             return
-        self.root.after_idle(self._commit_language)
+        self._commit_code(code)
 
     def _on_language(self, _event=None) -> None:
-        self.root.after_idle(self._commit_language)
+        self._commit_visible_language()
+
+    def _commit_visible_language(self) -> None:
+        code = i18n.known_code(self.language_var.get())
+        if code is None:
+            try:
+                if not self.language_box.winfo_exists():
+                    return
+                index = int(self.language_box.current())
+            except (tk.TclError, TypeError, ValueError):
+                return
+            if not 0 <= index < len(i18n.LANGUAGES):
+                return
+            code = i18n.LANGUAGES[index][0]
+        self._commit_code(code)
 
     def _commit_language(self) -> None:
+        self._commit_visible_language()
+
+    def _commit_code(self, code: str) -> None:
+        code = i18n.normalize(code)
+        if self._in_language_commit:
+            self._queued_language = code
+            return
+        self._in_language_commit = True
         try:
-            if not self.language_box.winfo_exists():
-                return
-            index = int(self.language_box.current())
-        except (tk.TclError, TypeError, ValueError):
-            return
-        if index < 0 or index >= len(i18n.LANGUAGES):
-            return
-        code = i18n.LANGUAGES[index][0]
-        self._write_settings(
-            str(self.config.get("sound_file") or ""),
-            bool(self.popup_var.get()),
-            code,
-        )
-        self._hint_key = "language_saved"
-        self._apply_language()
+            while True:
+                if code == self._applied_code and code == self.config.get("language"):
+                    notify.apply_popup_language(self.root, code, _font_family(code))
+                else:
+                    if self.config.get("language") != code:
+                        self._write_settings(
+                            str(self.config.get("sound_file") or ""),
+                            bool(self.popup_var.get()),
+                            code,
+                        )
+                    if self._applied_code != code:
+                        if self._applied_code is not None:
+                            self._hint_key = "language_saved"
+                        self._apply_language()
+                queued = self._queued_language
+                self._queued_language = None
+                if queued is None or queued == code:
+                    break
+                code = queued
+        finally:
+            self._in_language_commit = False
 
     def _sync_buttons(self) -> None:
         running = self.thread is not None and self.thread.is_alive()
@@ -441,6 +496,165 @@ def _stored_sound(path: Path) -> str:
     return str(relative)
 
 
+def _popup_texts(widget) -> list[str]:
+    texts: list[str] = []
+
+    def walk(child) -> None:
+        try:
+            text = str(child.cget("text"))
+        except tk.TclError:
+            text = ""
+        if text:
+            texts.append(text)
+        for grandchild in child.winfo_children():
+            walk(grandchild)
+
+    walk(widget)
+    return texts
+
+
+def language_switch_self_test() -> int:
+    """표시 언어가 바뀌면 본 창과 이미 떠 있는 팝업이 같이 바뀌는지 확인한다."""
+    import json
+    import shutil
+    import tempfile
+
+    problems: list[str] = []
+
+    def check(name: str, actual, expected) -> None:
+        if actual != expected:
+            problems.append(f"{name}: {actual!r} != {expected!r}")
+
+    check("known-en", i18n.known_code("English"), "en")
+    check("known-zh", i18n.known_code("中文"), "zh")
+    check("known-ja", i18n.known_code("日本語"), "ja")
+    check("known-ko", i18n.known_code("한국어"), "ko")
+    check("known-unknown", i18n.known_code("not-a-language"), None)
+    check("unknown-label-stays-korean-code", i18n.code_from_label("not-a-language"), "ko")
+
+    real_path = paths.install_dir() / "config.json"
+    real_before = real_path.read_bytes()
+    folder = Path(tempfile.mkdtemp(prefix="doorbell-lang-"))
+    config_path = folder / "config.json"
+    shutil.copy(real_path, config_path)
+    app = App(auto_start=False, config_path=config_path)
+    try:
+        app.root.withdraw()
+        app.root.update()
+        check("boot-title", app.root.title(), f"{i18n.text('ko', 'app_title')} {paths.APP_VERSION}")
+        check("boot-start", app.start_button.cget("text"), i18n.text("ko", "start"))
+        check("boot-hint", app.hint_var.get(), i18n.text("ko", "hint_saved"))
+        check("boot-config", app.config.get("language"), "ko")
+
+        popup = notify.open_popup(app.root, auto_close_ms=0, language="ko")
+        app.root.update()
+
+        def expect_ui(code: str, hint_key: str, same_popup) -> None:
+            check(f"{code}-title", app.root.title(), f"{i18n.text(code, 'app_title')} {paths.APP_VERSION}")
+            check(f"{code}-heading", app.title_label.cget("text"), i18n.text(code, "app_title"))
+            check(f"{code}-intro", app.intro_label.cget("text"), i18n.text(code, "intro"))
+            check(f"{code}-language", app.language_heading.cget("text"), i18n.text(code, "language_heading"))
+            check(f"{code}-status-heading", app.status_heading.cget("text"), i18n.text(code, "status_heading"))
+            check(f"{code}-sound-heading", app.sound_heading.cget("text"), i18n.text(code, "sound_heading"))
+            check(f"{code}-status", app.status_var.get(), i18n.text(code, "preparing"))
+            check(f"{code}-start", app.start_button.cget("text"), i18n.text(code, "start"))
+            check(f"{code}-stop", app.stop_button.cget("text"), i18n.text(code, "stop"))
+            check(f"{code}-browse", app.browse_button.cget("text"), i18n.text(code, "browse"))
+            check(f"{code}-preview", app.preview_button.cget("text"), i18n.text(code, "preview"))
+            check(f"{code}-check", app.popup_check.cget("text"), i18n.text(code, "popup_check"))
+            check(f"{code}-hint", app.hint_var.get(), i18n.text(code, hint_key))
+            check(f"{code}-config", app.config.get("language"), code)
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            check(f"{code}-file", saved.get("language"), code)
+            check(f"{code}-sound", saved.get("sound_file"), "sounds/done.wav")
+            check(f"{code}-popup-flag", saved.get("popup_enabled"), True)
+            check(f"{code}-window", (saved.get("window") or {}).get("title"), "Perplexity")
+            if same_popup is not None:
+                check(f"{code}-popup-alive", bool(same_popup.winfo_exists()), True)
+                check(f"{code}-popup-title", same_popup.title(), i18n.text(code, "popup_title"))
+                texts = _popup_texts(same_popup)
+                check(f"{code}-popup-message", i18n.text(code, "popup_message") in texts, True)
+                check(f"{code}-popup-detail", i18n.text(code, "popup_detail") in texts, True)
+                check(f"{code}-popup-close", i18n.text(code, "popup_close") in texts, True)
+
+        app.language_var.set("English")
+        app.root.update()
+        expect_ui("en", "language_saved", popup)
+        app.language_var.set("中文")
+        app.root.update()
+        expect_ui("zh", "language_saved", popup)
+        app.language_var.set("日本語")
+        app.root.update()
+        expect_ui("ja", "language_saved", popup)
+        app.language_var.set("한국어")
+        app.root.update()
+        expect_ui("ko", "language_saved", popup)
+
+        app.root.deiconify()
+        app.root.geometry("520x470+60+60")
+        app.root.update()
+        box = app.language_box
+        popdown = box.tk.call("ttk::combobox::PopdownWindow", box)
+        listbox = f"{popdown}.f.l"
+
+        def item_point(index: int):
+            box.tk.call("ttk::combobox::Post", box)
+            app.root.update()
+            raw = box.tk.call(listbox, "bbox", index)
+            if not raw:
+                return None
+            if isinstance(raw, str):
+                parts = [int(part) for part in raw.split()]
+            else:
+                parts = [int(part) for part in raw]
+            if len(parts) != 4:
+                return None
+            return parts[0] + 2, parts[1] + max(parts[3] // 2, 1)
+
+        def click_item(index: int, release: bool) -> None:
+            point = item_point(index)
+            if point is None:
+                problems.append(f"list-bbox-{index}-missing")
+                return
+            x, y = point
+            app.root.tk.call("event", "generate", listbox, "<ButtonPress-1>", "-x", x, "-y", y)
+            if release:
+                app.root.tk.call("event", "generate", listbox, "<ButtonRelease-1>", "-x", x, "-y", y)
+            else:
+                app.root.tk.call("event", "generate", listbox, "<FocusOut>")
+            app.root.update()
+
+        click_item(1, False)
+        if not any(item.startswith("list-bbox-1") for item in problems):
+            expect_ui("en", "language_saved", popup)
+        click_item(3, True)
+        if not any(item.startswith("list-bbox-3") for item in problems):
+            expect_ui("ja", "language_saved", popup)
+
+        app.language_var.set("not-a-language")
+        app.root.update()
+        check("garbage-keeps-language", app.config.get("language"), "ja")
+        check("garbage-keeps-title", app.root.title(), f"{i18n.text('ja', 'app_title')} {paths.APP_VERSION}")
+        check("garbage-keeps-popup", popup.title(), i18n.text("ja", "popup_title"))
+
+        later = notify.open_popup(app.root, auto_close_ms=0, language=app._lang(), font_family=_font_family(app._lang()))
+        app.root.update()
+        check("later-popup-title", later.title(), i18n.text("ja", "popup_title"))
+        later_texts = _popup_texts(later)
+        check("later-popup-message", i18n.text("ja", "popup_message") in later_texts, True)
+        check("later-popup-close", i18n.text("ja", "popup_close") in later_texts, True)
+        check("real-config-unchanged", real_path.read_bytes(), real_before)
+    finally:
+        app.close()
+        shutil.rmtree(folder, ignore_errors=True)
+
+    if problems:
+        print("language-check 실패: " + "; ".join(problems))
+        return 1
+    print("language-check 통과")
+    return 0
+
+
 def run_check() -> int:
     app = App(auto_start=True)
     found: dict = {}
@@ -506,7 +720,10 @@ def _main(argv: list[str] | None = None) -> int:
     inspect_ui.configure_stdio()
     parser = argparse.ArgumentParser(description="Perplexity 완료 알림")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--language-check", action="store_true")
     args = parser.parse_args(argv)
+    if args.language_check:
+        return language_switch_self_test()
     if args.check:
         return run_check()
     if already_running():

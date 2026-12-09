@@ -1187,6 +1187,14 @@ def self_test() -> int:
     check("real-config-language", real["language"] == "ko")
     check("real-wav-plays-as-file", notify.validate_wav(notify.resolve_sound_file(real["sound_file"])) is None)
 
+    try:
+        import app as doorbell_app
+
+        if doorbell_app.language_switch_self_test() != 0:
+            failures.append("language-switch-ui")
+    except Exception as exc:
+        failures.append("language-switch-ui:" + type(exc).__name__)
+
     if failures:
         print("self-test 실패: " + ", ".join(failures))
         return 1
