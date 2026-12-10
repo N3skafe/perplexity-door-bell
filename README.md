@@ -1,6 +1,9 @@
-# Perplexity completion alert
+# Perplexity completion alert (project runa)
 
 A Windows program that plays a sound and shows a popup when a response finishes in the Perplexity desktop app. Licensed under [MIT](LICENSE).
+
+![Main window in English](docs/main.png)
+![Completion popup in English](docs/popup.png)
 
 You do not need Python. Download `PerplexityDoorBell.exe` from the release and run it. It does not read the answer, the text in the input box, or login information, and it does not click or type in the Perplexity window.
 
