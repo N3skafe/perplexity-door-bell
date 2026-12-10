@@ -1176,7 +1176,7 @@ def self_test() -> int:
     check("anchor-no-class-fallback", _pick_anchor_source(0, None) == "missing")
     check("real-config-has-anchor", real["anchor"]["automation_id"] == "ask-input")
     check("real-config-class-token", real["anchor"]["class_contains"] == "composer-editable")
-    check("app-version", paths.APP_VERSION == "1.1.2")
+    check("app-version", paths.APP_VERSION == "1.1.3")
     check("real-config-armed", will_play_sound(real) is True)
     check("real-config-stop-name", real["generating_names"] == ["응답 중지(Esc)"])
     check("real-config-sounds-on-disappear", real["sound_on_stop_disappear"] is True)

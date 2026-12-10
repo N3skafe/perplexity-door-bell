@@ -78,7 +78,7 @@ class App:
     def __init__(self, auto_start: bool = True, config_path: Path | None = None):
         paths.ensure_install_files()
         notify.ensure_default_sound(notify.DEFAULT_SOUND)
-        self.path = config_path or monitor.CONFIG_PATH
+        self.path = paths.writable_config_path(config_path or monitor.CONFIG_PATH)
         self.config = monitor.load_config(self.path)
         self.queue: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -98,6 +98,7 @@ class App:
         self._last_rebound = False
         self._hint_key: str | None = None
         self._applied_code: str | None = None
+        self._unsaved_language: str | None = None
         self._queued_language: str | None = None
         self._in_language_commit = False
         self._drain_after: str | None = None
@@ -327,15 +328,21 @@ class App:
                 if code == self._applied_code and code == self.config.get("language"):
                     notify.apply_popup_language(self.root, code, _font_family(code))
                 else:
+                    saved = True
                     if self.config.get("language") != code:
-                        self._write_settings(
-                            str(self.config.get("sound_file") or ""),
-                            bool(self.popup_var.get()),
-                            code,
-                        )
+                        try:
+                            self._write_settings(
+                                str(self.config.get("sound_file") or ""),
+                                bool(self.popup_var.get()),
+                                code,
+                            )
+                        except OSError:
+                            saved = False
+                            self._unsaved_language = code
+                            self.config["language"] = code
                     if self._applied_code != code:
                         if self._applied_code is not None:
-                            self._hint_key = "language_saved"
+                            self._hint_key = "language_saved" if saved else "save_failed"
                         self._apply_language()
                 queued = self._queued_language
                 self._queued_language = None
@@ -416,11 +423,22 @@ class App:
 
     def _write_settings(self, sound_file: str, popup_enabled: bool, language: str | None = None) -> None:
         chosen = self._lang() if language is None else i18n.normalize(language)
+        try:
+            self._persist_settings(sound_file, popup_enabled, chosen)
+        except OSError:
+            relocated = paths.writable_config_path(self.path)
+            if relocated.resolve() == Path(self.path).resolve():
+                raise
+            self.path = relocated
+            self._persist_settings(sound_file, popup_enabled, chosen)
+
+    def _persist_settings(self, sound_file: str, popup_enabled: bool, language: str) -> None:
         with monitor.ALERT_LOCK:
-            monitor.save_alert_settings(self.path, sound_file, popup_enabled, chosen)
+            monitor.save_alert_settings(self.path, sound_file, popup_enabled, language)
             self.config["sound_file"] = sound_file
             self.config["popup_enabled"] = popup_enabled
-            self.config["language"] = chosen
+            self.config["language"] = language
+            self._unsaved_language = None
 
     def _enqueue_alert(self, token: str) -> None:
         with monitor.ALERT_LOCK:
@@ -440,6 +458,8 @@ class App:
             try:
                 with monitor.ALERT_LOCK:
                     monitor.refresh_alert_settings(self.path, self.config)
+                    if self._unsaved_language:
+                        self.config["language"] = self._unsaved_language
                 obs, cached = monitor.follow_window(self.config, None, cached, monitor.select_window)
             except Exception:
                 obs = {"status": "read_failed", "buttons": [], "window": {}}
@@ -511,6 +531,79 @@ def _popup_texts(widget) -> list[str]:
 
     walk(widget)
     return texts
+
+
+def _locked_config_language_check() -> list[str]:
+    """exe 옆 설정에 쓸 수 없어도 언어와 팝업은 바뀌고, 그 내용은 다른 파일에 남는다."""
+    import json
+    import os
+    import shutil
+    import stat
+    import tempfile
+
+    problems: list[str] = []
+
+    def check(name: str, actual, expected) -> None:
+        if actual != expected:
+            problems.append(f"{name}: {actual!r} != {expected!r}")
+
+    real_path = paths.install_dir() / "config.json"
+    folder = Path(tempfile.mkdtemp(prefix="doorbell-locked-"))
+    home = folder / "settings"
+    locked = folder / "install" / "config.json"
+    locked.parent.mkdir()
+    shutil.copy(real_path, locked)
+    os.chmod(locked, stat.S_IREAD)
+    previous = os.environ.get("DOORBELL_CONFIG_DIR")
+    os.environ["DOORBELL_CONFIG_DIR"] = str(home)
+    import sys
+
+    sys.frozen = True
+    try:
+        frozen = paths.user_config_path()
+        check("frozen-ignores-env", home.name in str(frozen), False)
+        check("frozen-folder", frozen.parent.name, "PerplexityDoorBell")
+    finally:
+        delattr(sys, "frozen")
+    app = None
+    try:
+        check("locked-unwritable", paths.can_update_file(locked), False)
+        try:
+            link = folder / "config-link.json"
+            os.symlink(locked, link)
+            check("symlink-unwritable", paths.can_update_file(link), False)
+        except OSError:
+            pass
+        app = App(auto_start=False, config_path=locked)
+        app.root.withdraw()
+        app.root.update()
+        check("uses-writable-copy", app.path.resolve(), (home / "config.json").resolve())
+        popup = notify.open_popup(app.root, auto_close_ms=0, language="ko")
+        app.root.update()
+        app.language_var.set("日本語")
+        app.root.update()
+        check("locked-title", app.root.title(), f"{i18n.text('ja', 'app_title')} {paths.APP_VERSION}")
+        check("locked-start", app.start_button.cget("text"), i18n.text("ja", "start"))
+        check("locked-hint", app.hint_var.get(), i18n.text("ja", "language_saved"))
+        check("locked-popup", popup.title(), i18n.text("ja", "popup_title"))
+        check("locked-close", i18n.text("ja", "popup_close") in _popup_texts(popup), True)
+        saved = json.loads(app.path.read_text(encoding="utf-8"))
+        check("locked-saved", saved.get("language"), "ja")
+        original = json.loads(locked.read_text(encoding="utf-8"))
+        check("locked-original", original.get("language"), "ko")
+    finally:
+        if app is not None:
+            app.close()
+        if previous is None:
+            os.environ.pop("DOORBELL_CONFIG_DIR", None)
+        else:
+            os.environ["DOORBELL_CONFIG_DIR"] = previous
+        try:
+            os.chmod(locked, stat.S_IWRITE)
+        except OSError:
+            pass
+        shutil.rmtree(folder, ignore_errors=True)
+    return problems
 
 
 def language_switch_self_test() -> int:
@@ -647,6 +740,8 @@ def language_switch_self_test() -> int:
     finally:
         app.close()
         shutil.rmtree(folder, ignore_errors=True)
+
+    problems.extend(_locked_config_language_check())
 
     if problems:
         print("language-check 실패: " + "; ".join(problems))
