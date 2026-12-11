@@ -997,7 +997,8 @@ def init_uia() -> bool:
         import comtypes
         from pywinauto import timings
         from pywinauto.uia_defines import IUIA
-    except ImportError:
+    except ImportError as exc:
+        print(f"{type(exc).__name__}: {exc}")
         print("pywinauto가 설치되어 있지 않습니다.")
         print("설치: python -m pip install -r requirements.txt")
         return False

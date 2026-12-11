@@ -17,8 +17,22 @@ import inspect_ui
 import monitor
 import notify
 import paths
+import autostart
+import tray
 
 _MUTEX = None
+TITLE_LIMIT = 80
+
+
+def _thread_title(hwnd: int) -> str:
+    try:
+        raw = inspect_ui._window_text(hwnd)
+    except Exception:
+        return ""
+    text = " ".join(str(raw or "").split())
+    if len(text) > TITLE_LIMIT:
+        text = text[: TITLE_LIMIT - 1].rstrip() + "…"
+    return text
 
 
 def already_running() -> bool:
@@ -85,12 +99,20 @@ class App:
         self.thread: threading.Thread | None = None
         self.tracker: monitor.Tracker | None = None
         self.root = tk.Tk()
-        self.root.geometry("520x470")
-        self.root.minsize(480, 430)
+        self.root.geometry("520x640")
+        self.root.minsize(480, 560)
         self.status_var = tk.StringVar()
         self.hint_var = tk.StringVar()
         self.sound_var = tk.StringVar(value=str(self.config.get("sound_file") or ""))
         self.popup_var = tk.BooleanVar(value=bool(self.config.get("popup_enabled")))
+        self.seconds_var = tk.StringVar(value=str(self._popup_seconds()))
+        self.title_var = tk.BooleanVar(value=self.config.get("show_thread_title", True) is not False)
+        self.focus_var = tk.BooleanVar(value=bool(self.config.get("focus_on_close")))
+        self._last_hwnd = 0
+        self.tray_var = tk.BooleanVar(value=bool(self.config.get("start_minimized")))
+        self.autostart_var = tk.BooleanVar(value=autostart.is_enabled())
+        self._tray = None
+        self._thread_title = ""
         self.language_var = tk.StringVar(value=i18n.label_for(self.config.get("language")))
         self._status_key: str | None = None
         self._last_obs: dict | None = None
@@ -102,15 +124,18 @@ class App:
         self._queued_language: str | None = None
         self._in_language_commit = False
         self._drain_after: str | None = None
+        self._picking = False
         self._build()
         self._apply_language()
         # 표시 값이 바뀌는 순간 언어를 적용한다. 목록 클릭은 current()를 비워 둔 채
         # 글자만 바꿀 수 있어서, 인덱스를 나중에 다시 읽으면 한국어로 남는다.
         self.language_var.trace_add("write", self._on_language_var)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_button)
         self._schedule_drain()
         if auto_start:
             self.start()
+        if self.config.get("start_minimized"):
+            self._hide_to_tray()
 
     def _lang(self) -> str:
         return i18n.normalize(self.config.get("language"))
@@ -145,6 +170,8 @@ class App:
         self.start_button.pack(side="left")
         self.stop_button = ttk.Button(buttons, command=self.stop)
         self.stop_button.pack(side="left", padx=(8, 0))
+        self.pick_button = ttk.Button(buttons, command=self.pick_window)
+        self.pick_button.pack(side="left", padx=(8, 0))
         self.sound_heading = ttk.Label(outer)
         self.sound_heading.pack(anchor="w")
         ttk.Label(outer, textvariable=self.sound_var, wraplength=480).pack(anchor="w", pady=(2, 6))
@@ -156,6 +183,28 @@ class App:
         self.preview_button.pack(side="left", padx=(8, 0))
         self.popup_check = ttk.Checkbutton(outer, variable=self.popup_var, command=self._save_popup)
         self.popup_check.pack(anchor="w", pady=(12, 8))
+        seconds_row = ttk.Frame(outer)
+        seconds_row.pack(anchor="w", pady=(0, 2))
+        self.seconds_label = ttk.Label(seconds_row)
+        self.seconds_label.pack(side="left")
+        self.seconds_box = ttk.Spinbox(
+            seconds_row, from_=0, to=3600, width=5, textvariable=self.seconds_var, command=self._save_seconds
+        )
+        self.seconds_box.pack(side="left", padx=(8, 0))
+        self.seconds_box.bind("<Return>", lambda _e: self._save_seconds())
+        self.seconds_box.bind("<FocusOut>", lambda _e: self._save_seconds())
+        self.title_check = ttk.Checkbutton(
+            outer, variable=self.title_var, command=lambda: self._save_flag("show_thread_title", self.title_var)
+        )
+        self.title_check.pack(anchor="w", pady=(0, 2))
+        self.focus_check = ttk.Checkbutton(
+            outer, variable=self.focus_var, command=lambda: self._save_flag("focus_on_close", self.focus_var)
+        )
+        self.focus_check.pack(anchor="w", pady=(0, 2))
+        self.autostart_check = ttk.Checkbutton(outer, variable=self.autostart_var, command=self._save_autostart)
+        self.autostart_check.pack(anchor="w", pady=(0, 2))
+        self.tray_check = ttk.Checkbutton(outer, variable=self.tray_var, command=self._save_tray)
+        self.tray_check.pack(anchor="w", pady=(0, 8))
         self.hint_label = ttk.Label(outer, textvariable=self.hint_var, wraplength=480)
         self.hint_label.pack(anchor="w")
         self._sync_buttons()
@@ -175,9 +224,15 @@ class App:
         self.sound_heading.configure(text=i18n.text(lang, "sound_heading"), font=heading)
         self.start_button.configure(text=i18n.text(lang, "start"))
         self.stop_button.configure(text=i18n.text(lang, "stop"))
+        self.pick_button.configure(text=i18n.text(lang, "pick_window"))
         self.browse_button.configure(text=i18n.text(lang, "browse"))
         self.preview_button.configure(text=i18n.text(lang, "preview"))
         self.popup_check.configure(text=i18n.text(lang, "popup_check"))
+        self.seconds_label.configure(text=i18n.text(lang, "popup_seconds_label"))
+        self.title_check.configure(text=i18n.text(lang, "title_check"))
+        self.focus_check.configure(text=i18n.text(lang, "focus_check"))
+        self.autostart_check.configure(text=i18n.text(lang, "autostart_check"))
+        self.tray_check.configure(text=i18n.text(lang, "tray_check"))
         self.hint_label.configure(font=body)
         self.status_var.set(self._render_status())
         if not self._hint_key:
@@ -376,6 +431,9 @@ class App:
         self._sync_buttons()
 
     def close(self) -> None:
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
         self.stop_event.set()
         try:
             if self._drain_after is not None:
@@ -413,6 +471,75 @@ class App:
         self.sound_var.set(stored)
         self._set_hint("sound_saved")
 
+    def pick_window(self) -> None:
+        """Perplexity 창 목록을 다른 스레드에서 읽고, 결과가 오면 선택 창을 연다."""
+        if self._picking:
+            return
+        self._picking = True
+        self._set_hint("pick_busy")
+        config = dict(self.config)
+
+        def work() -> None:
+            rows: list[dict] = []
+            try:
+                if inspect_ui.init_uia():
+                    rows = monitor.candidate_windows(config)
+            except Exception:
+                rows = []
+            self.queue.put(("pick", rows))
+
+        threading.Thread(target=work, name="doorbell-pick", daemon=True).start()
+
+    def _open_pick_dialog(self, rows: list[dict]) -> None:
+        self._picking = False
+        lang = self._lang()
+        if not rows:
+            self._set_hint("pick_none")
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title(i18n.text(lang, "pick_dialog_title"))
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.grid(sticky="nsew")
+        listbox = tk.Listbox(frame, width=56, height=min(max(len(rows), 3), 10), exportselection=False)
+        listbox.grid(sticky="nsew")
+        pinned = (self.config.get("pinned") or {}).get("hwnd")
+        for index, row in enumerate(rows):
+            title = row["title"] or i18n.text(lang, "pick_untitled")
+            listbox.insert("end", f"{title}  ·  {row['hwnd_hex']}  ·  PID {row['pid']}")
+            if row["hwnd"] == pinned:
+                listbox.selection_set(index)
+
+        def choose() -> None:
+            selection = listbox.curselection()
+            if len(selection) != 1:
+                return
+            self._apply_pinned(rows[selection[0]]["hwnd"])
+            dialog.destroy()
+
+        def automatic() -> None:
+            self._apply_pinned(None)
+            dialog.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(sticky="e", pady=(10, 0))
+        ttk.Button(buttons, text=i18n.text(lang, "pick_choose"), command=choose).pack(side="left")
+        ttk.Button(buttons, text=i18n.text(lang, "pick_auto"), command=automatic).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text=i18n.text(lang, "popup_close"), command=dialog.destroy).pack(side="left", padx=(8, 0))
+        listbox.bind("<Double-Button-1>", lambda _event: choose())
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+
+    def _apply_pinned(self, hwnd: int | None) -> None:
+        with monitor.ALERT_LOCK:
+            if hwnd is None:
+                self.config.pop("pinned", None)
+                pinned = None
+            else:
+                pinned = {"hwnd": int(hwnd), "pid": monitor.pid_of(int(hwnd))}
+                self.config["pinned"] = pinned
+        self._set_hint("pick_saved" if pinned else "pick_cleared")
+
     def preview(self) -> None:
         error = notify.play_wav(notify.resolve_sound_file(str(self.config.get("sound_file") or "")))
         self._set_hint(error or "preview_ok")
@@ -420,6 +547,86 @@ class App:
     def _save_popup(self) -> None:
         self._write_settings(str(self.config.get("sound_file") or ""), bool(self.popup_var.get()), self._lang())
         self._set_hint("popup_on" if self.popup_var.get() else "popup_off")
+
+
+    def _popup_seconds(self) -> int:
+        try:
+            return max(0, min(3600, int(self.config.get("popup_seconds", 8))))
+        except (TypeError, ValueError):
+            return 8
+
+    def _save_seconds(self) -> None:
+        try:
+            value = max(0, min(3600, int(str(self.seconds_var.get()).strip())))
+        except ValueError:
+            self.seconds_var.set(str(self._popup_seconds()))
+            return
+        self.seconds_var.set(str(value))
+        if value == self._popup_seconds() and "popup_seconds" in self.config:
+            return
+        try:
+            monitor.save_setting(self.path, "popup_seconds", value)
+        except OSError:
+            self._set_hint("save_failed")
+            return
+        with monitor.ALERT_LOCK:
+            self.config["popup_seconds"] = value
+        self._set_hint("setting_saved")
+
+
+    def _save_flag(self, key: str, var: tk.BooleanVar) -> bool:
+        value = bool(var.get())
+        try:
+            monitor.save_setting(self.path, key, value)
+        except OSError:
+            var.set(not value)
+            self._set_hint("save_failed")
+            return False
+        with monitor.ALERT_LOCK:
+            self.config[key] = value
+        self._set_hint("setting_saved")
+        return True
+
+    def _save_autostart(self) -> None:
+        value = bool(self.autostart_var.get())
+        try:
+            autostart.set_enabled(value)
+        except OSError:
+            self.autostart_var.set(not value)
+            self._set_hint("autostart_failed")
+            return
+        self._set_hint("setting_saved")
+
+    def _save_tray(self) -> None:
+        if self.tray_var.get() and not tray.available():
+            self.tray_var.set(False)
+            self._set_hint("tray_missing")
+            return
+        self._save_flag("start_minimized", self.tray_var)
+
+    def _hide_to_tray(self) -> bool:
+        if self._tray is None:
+            if not tray.available():
+                self._set_hint("tray_missing")
+                return False
+            self._tray = tray.Tray(
+                on_show=lambda: self.queue.put(("tray", "show")),
+                on_quit=lambda: self.queue.put(("tray", "quit")),
+                label=lambda key: i18n.text(self._lang(), key),
+            )
+            self._tray.start()
+        self.root.withdraw()
+        return True
+
+    def _show_from_tray(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+
+    def _on_close_button(self) -> None:
+        if self.config.get("start_minimized") and self._hide_to_tray():
+            return
+        self.close()
+
 
     def _write_settings(self, sound_file: str, popup_enabled: bool, language: str | None = None) -> None:
         chosen = self._lang() if language is None else i18n.normalize(language)
@@ -445,7 +652,8 @@ class App:
             popup = bool(self.config.get("popup_enabled"))
             current = str(self.config.get("sound_file") or token)
             language = str(self.config.get("language") or "ko")
-        self.queue.put(("alert", current, popup, language))
+            title = self._thread_title if self.config.get("show_thread_title", True) is not False else ""
+        self.queue.put(("alert", current, popup, language, title))
 
     def _loop(self) -> None:
         if not inspect_ui.init_uia():
@@ -460,7 +668,8 @@ class App:
                     monitor.refresh_alert_settings(self.path, self.config)
                     if self._unsaved_language:
                         self.config["language"] = self._unsaved_language
-                obs, cached = monitor.follow_window(self.config, None, cached, monitor.select_window)
+                pinned = monitor.pinned_hwnd(self.config)
+                obs, _ = monitor.follow_window(self.config, pinned, None, monitor.select_window)
             except Exception:
                 obs = {"status": "read_failed", "buttons": [], "window": {}}
             tracker = self.tracker
@@ -468,7 +677,12 @@ class App:
                 return
             result = tracker.update(obs, started)
             hwnd = (obs.get("window") or {}).get("hwnd")
+            if hwnd:
+                self._last_hwnd = int(hwnd)
             iconic = bool((obs.get("window") or {}).get("is_iconic"))
+            if "generating" in result["events"] and hwnd:
+                show_title = self.config.get("show_thread_title", True) is not False
+                self._thread_title = _thread_title(hwnd) if show_title else ""
             rebound = False
             if obs.get("status") == "ok" and not iconic:
                 if seen not in (None, hwnd) and hwnd:
@@ -494,15 +708,31 @@ class App:
                     self._show_observation(obs, result, bool(rebound))
                 elif kind == "status_key":
                     self._show_status_key(str(item[1]))
+                elif kind == "pick":
+                    self._open_pick_dialog(item[1])
                 elif kind == "alert":
-                    _token, sound_file, popup, language = item
+                    _token, sound_file, popup, language, title = item
                     error = notify.play_wav(notify.resolve_sound_file(sound_file))
                     if popup:
                         try:
-                            notify.open_popup(self.root, language=language, font_family=_font_family(language))
+                            focus = self._last_hwnd if self.config.get("focus_on_close") else 0
+                            notify.open_popup(
+                                self.root,
+                                auto_close_ms=self._popup_seconds() * 1000,
+                                language=language,
+                                font_family=_font_family(language),
+                                thread_title=title,
+                                focus_hwnd=focus,
+                            )
                         except tk.TclError:
                             error = error or "popup_failed"
                     self._set_hint(error or "alert_sent")
+                elif kind == "tray":
+                    if item[1] == "show":
+                        self._show_from_tray()
+                    else:
+                        self.close()
+                        return
         except queue.Empty:
             pass
         self._schedule_drain()
@@ -661,7 +891,7 @@ def language_switch_self_test() -> int:
             check(f"{code}-file", saved.get("language"), code)
             check(f"{code}-sound", saved.get("sound_file"), "sounds/done.wav")
             check(f"{code}-popup-flag", saved.get("popup_enabled"), True)
-            check(f"{code}-window", (saved.get("window") or {}).get("title"), "Perplexity")
+            check(f"{code}-window", (saved.get("window") or {}).get("process_exe"), "Perplexity.exe")
             if same_popup is not None:
                 check(f"{code}-popup-alive", bool(same_popup.winfo_exists()), True)
                 check(f"{code}-popup-title", same_popup.title(), i18n.text(code, "popup_title"))

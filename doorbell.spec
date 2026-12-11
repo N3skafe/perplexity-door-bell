@@ -3,13 +3,16 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [("config.json", "."), ("sounds/done.wav", "sounds")]
 binaries = []
-hiddenimports = ["i18n", "paths", "notify", "monitor", "inspect_ui"]
+hiddenimports = ["i18n", "paths", "notify", "monitor", "inspect_ui", "autostart", "tray", "pystray._win32"]
 
 for package in ("comtypes", "pywinauto"):
     package_datas, package_binaries, package_hidden = collect_all(package)
     datas += package_datas
     binaries += package_binaries
-    hiddenimports += package_hidden
+    hiddenimports += [m for m in package_hidden if not m.startswith("comtypes.gen")]
+
+datas = [d for d in datas if "comtypes" + "/gen" not in d[0].replace("\\", "/")
+         and "comtypes" + "\\gen" not in d[0]]
 
 a = Analysis(
     ["app.py"],

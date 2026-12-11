@@ -3,13 +3,14 @@
 A Windows program that plays a sound and shows a popup when a response finishes in the Perplexity desktop app. Licensed under [MIT](LICENSE).
 
 ![Main window in English](docs/main.png)
+![Window selection in English](docs/window_pick.png)
 ![Completion popup in English](docs/popup.png)
 
 You do not need Python. Download `PerplexityDoorBell.exe` from the release and run it. It does not read the answer, the text in the input box, or login information, and it does not click or type in the Perplexity window.
 
-Perplexity does not send a completion event. The program watches the on-screen button `응답 중지(Esc)`. When that button was visible and then stays gone for one second, it alerts once. A normal finish, a cancel, and an error stop share that alert. A missing window, a failed read, and a minimized window do not.
+Perplexity does not send a completion event. The program watches the on-screen stop button, found by a name that ends with `(Esc)`, such as `응답 중지(Esc)` in Korean or `Zatrzymaj odpowiedź (Esc)` in Polish. When that button was visible and then stays gone for one second, it alerts once. A normal finish, a cancel, and an error stop share that alert. A missing window, a failed read, and a minimized window do not.
 
-The window language is 한국어, English, 中文, or 日本語. Detection still looks for the Korean button name above. That behavior was checked with Perplexity’s own interface set to Korean.
+The window language of this program is 한국어, English, 中文, 日本語, or Polski. Detection does not depend on the interface language of Perplexity, because it looks for the `(Esc)` ending of the stop button name.
 
 ## Requirements
 
@@ -28,16 +29,22 @@ The first launch creates `sounds\done.wav` next to the exe. Language, sound, and
 
 Watching starts as soon as the program opens.
 
-- **Language**: 한국어, English, 中文, 日本語. This is the language of this program’s window. The main window and an open completion popup change immediately.
+- **Language**: 한국어, English, 中文, 日本語, Polski. This is the language of this program’s window. The main window and an open completion popup change immediately.
+- **Select window**: choose which Perplexity window to watch. The list shows the title, window handle, and process ID. Choose **Automatic** to go back to automatic search. If the pinned window closes, automatic search resumes.
 - **Browse**: choose a wav file for the alert.
 - **Preview**: play the selected sound.
 - **Show a popup when it finishes**: turn the completion popup on or off.
+- **Popup display time**: seconds before the popup closes by itself. `0` keeps it until you close it.
+- **Show thread title in the alert**: show the title of the watched thread in the popup.
+- **Bring the Perplexity window to the front when the popup closes**: when the popup closes, by button or by itself, the Perplexity window is restored and focused.
+- **Start with Windows**: start the program when you sign in.
+- **Start minimized to tray**: keep the program in the tray. This needs `pystray` and `Pillow`.
 
-If you quit Perplexity and open it again, the program finds the new window by process name, window title, and the input box.
+If you quit Perplexity and open it again, the program finds the new window by process name, window class, and the input box. Hidden and minimized windows are skipped, so only one window is found.
 
 ## When it alerts
 
-It alerts once when the on-screen button named `응답 중지(Esc)` appears and then stays gone for one second. A normal finish, a cancel, and a stop caused by an error all use this alert. Each generation plays the sound only once.
+It alerts once when the on-screen stop button, whose name ends with `(Esc)`, appears and then stays gone for one second. A normal finish, a cancel, and a stop caused by an error all use this alert. Each generation plays the sound only once.
 
 ## When it does not alert
 
@@ -50,7 +57,7 @@ While the window is minimized, the program can only tell that the app is still r
 
 ## What it does not read
 
-It does not read the answer, the text in the input box, or login information. It does not send any of that over the network. It does not click, type, or otherwise control the Perplexity window.
+It does not read the answer, the text in the input box, or login information. It does not send any of that over the network. It does not click, type, or otherwise control the Perplexity window. The only time it brings the Perplexity window forward is after the popup closes, and only if you turned that option on.
 
 ## Build it yourself
 
@@ -77,9 +84,9 @@ Perplexity 데스크톱 앱이 답을 만드는 동안 그 창을 읽고, 중지
 
 ## 동작
 
-0.5초마다 `Perplexity.exe`, 클래스 `Chrome_WidgetWin_1`, 제목 `Perplexity`인 창을 고릅니다. 입력란은 `ask-input`이 하나일 때 그것을 쓰고, 없으면 화면에 보이는 `composer-editable`이 하나일 때만 씁니다. 없거나 둘 이상이면 알리지 않습니다.
+0.5초마다 `Perplexity.exe`, 클래스 `Chrome_WidgetWin_1`인 창 중에서 숨겨지거나 최소화되지 않은 창을 고릅니다. 창 제목은 보지 않습니다. 입력란은 `ask-input`이 하나일 때 그것을 쓰고, 없으면 화면에 보이는 `composer-editable`이 하나일 때만 씁니다. 없거나 둘 이상이면 알리지 않습니다. 창이 여러 개면 `창 선택`으로 감시할 창을 직접 고를 수 있습니다.
 
-화면 안의 `응답 중지(Esc)`가 보였다가 1초 동안 없으면 한 번 알립니다. 정상 종료, 취소, 오류 정지가 같은 알림입니다. 앱을 끄거나, 읽기에 실패하거나, 최소화된 동안에는 알리지 않습니다. 다시 켜지면 프로세스와 입력란으로 새 창을 찾습니다.
+화면 안의 중지 버튼이 보였다가 1초 동안 없으면 한 번 알립니다. 중지 버튼은 이름이 `(Esc)`로 끝나는 버튼으로 찾습니다. 예: `응답 중지(Esc)`, `Zatrzymaj odpowiedź (Esc)`. 정상 종료, 취소, 오류 정지가 같은 알림입니다. 앱을 끄거나, 읽기에 실패하거나, 최소화된 동안에는 알리지 않습니다. 다시 켜지면 프로세스와 입력란으로 새 창을 찾습니다.
 
 버튼 이름과 입력란은 UI Automation으로 봅니다. 픽셀이나 네트워크로 답을 가져오지 않습니다. 알림음은 직접 만든 `sounds/done.wav`입니다. 팝업은 초점을 가져가지 않습니다. 포커스를 받으면 Windows 알림음이 하나 더 나기 때문입니다. 배포는 PyInstaller 단일 exe이고 서명은 없습니다.
 
@@ -113,10 +120,13 @@ Perplexity 데스크톱 앱이 답을 만드는 동안 그 창을 읽고, 중지
 
 1.1.3은 저장이 거절되어도 화면을 먼저 바꿉니다. exe 옆에 설정을 쓸 수 없으면 `%LOCALAPPDATA%\PerplexityDoorBell\config.json`에 저장합니다. 설치된 1.1.3에서 언어를 日本語로 바꾸면 창 제목과 저장값이 함께 바뀌는 것을 확인했습니다.
 
+### 폴란드어 화면에서 감지가 안 되고 창이 둘로 잡혔다
+
+폴란드어 Perplexity에서는 중지 버튼 이름이 `Zatrzymaj odpowiedź (Esc)`라서 한국어 이름만 보던 감지가 `Idle`에 머물렀습니다. 이제 이름이 `(Esc)`로 끝나는 버튼도 중지 버튼으로 봅니다. 같은 환경에서 창이 둘로 잡혀 알리지 않던 문제는, 숨겨지거나 최소화된 창을 후보에서 빼고 창 제목 의존을 없애서 풀었습니다. 창을 직접 고르는 `창 선택`도 이때 넣었습니다.
+
 ## 지금 한계
 
 - 최소화 중에는 앱이 켜져 있는지만 압니다. 생성이 끝났는지는 창을 펼친 뒤에만 구분합니다.
-- 감지 버튼 이름은 한국어 `응답 중지(Esc)`입니다. Perplexity 자체 언어를 한국어가 아닌 상태로 쓰면 되는지는 확인하지 않았습니다.
 - 창을 앞쪽으로 만들거나 최소화하는 실기 확인은 하지 않았습니다. 창을 활성화하거나 크기를 바꾸지 않으려고 단위 테스트로 대신했습니다.
 - exe는 서명되어 있지 않습니다.
 
@@ -125,7 +135,7 @@ Perplexity 데스크톱 앱이 답을 만드는 동안 그 창을 읽고, 중지
 - Windows 10 또는 Windows 11
 - [Perplexity 데스크톱 앱](https://www.perplexity.ai/download)
 
-화면 언어가 한국어인 Perplexity에서 동작을 확인했습니다.
+Perplexity 화면 언어와는 상관없이 동작합니다. 중지 버튼 이름이 `(Esc)`로 끝나기만 하면 됩니다.
 
 ## 받는 방법
 
@@ -139,16 +149,22 @@ Perplexity 데스크톱 앱이 답을 만드는 동안 그 창을 읽고, 중지
 
 실행하면 감시가 바로 시작됩니다.
 
-- **언어**: 한국어, English, 中文, 日本語. 이 프로그램 화면의 언어입니다. 본 창과 이미 떠 있는 완료 팝업이 바로 바뀝니다.
+- **언어**: 한국어, English, 中文, 日本語, Polski. 이 프로그램 화면의 언어입니다. 본 창과 이미 떠 있는 완료 팝업이 바로 바뀝니다.
+- **창 선택**: 감시할 Perplexity 창을 직접 고릅니다. 목록에 제목, 창 번호, PID가 보입니다. **자동**을 고르면 자동 검색으로 돌아갑니다. 고른 창이 닫혀도 자동 검색으로 돌아갑니다.
 - **찾아보기**: 알림에 쓸 wav 파일을 고릅니다.
 - **들어보기**: 고른 소리를 미리 듣습니다.
 - **끝났을 때 팝업 표시**: 완료 팝업을 켜거나 끕니다.
+- **팝업 표시 시간**: 팝업이 저절로 닫히기까지의 초입니다. `0`이면 닫을 때까지 둡니다.
+- **알림에 스레드 제목 표시**: 감시 중인 스레드의 제목을 팝업에 보여 줍니다.
+- **알림을 닫으면 Perplexity 창을 앞으로 가져오기**: 팝업이 닫히면(버튼이든 저절로든) Perplexity 창을 복원하고 앞으로 가져옵니다.
+- **Windows 시작 시 실행**: 로그인할 때 프로그램을 시작합니다.
+- **트레이로 최소화해서 시작**: 프로그램을 트레이에 둡니다. `pystray`와 `Pillow`가 필요합니다.
 
-Perplexity를 끄고 다시 켜도, 프로세스 이름과 창 제목, 입력란으로 새 창을 다시 찾습니다.
+Perplexity를 끄고 다시 켜도, 프로세스 이름과 창 클래스, 입력란으로 새 창을 다시 찾습니다. 숨겨지거나 최소화된 창은 건너뜁니다.
 
 ## 알림이 나올 때
 
-화면에 `응답 중지(Esc)` 버튼이 보였다가 1초 동안 사라지면 한 번 알립니다. 정상으로 끝난 경우, 사용자가 취소한 경우, 오류로 멈춘 경우가 모두 이 알림에 포함됩니다. 같은 생성에는 소리가 한 번만 납니다.
+화면에 이름이 `(Esc)`로 끝나는 중지 버튼이 보였다가 1초 동안 사라지면 한 번 알립니다. 정상으로 끝난 경우, 사용자가 취소한 경우, 오류로 멈춘 경우가 모두 이 알림에 포함됩니다. 같은 생성에는 소리가 한 번만 납니다.
 
 ## 알림이 나오지 않을 때
 
@@ -161,7 +177,7 @@ Perplexity를 끄고 다시 켜도, 프로세스 이름과 창 제목, 입력란
 
 ## 읽지 않는 것
 
-답변 본문, 입력란에 쓴 글, 로그인 정보는 읽지 않습니다. 네트워크로 보내지도 않습니다. 클릭이나 키 입력으로 Perplexity 창을 조작하지 않습니다.
+답변 본문, 입력란에 쓴 글, 로그인 정보는 읽지 않습니다. 네트워크로 보내지도 않습니다. 클릭이나 키 입력으로 Perplexity 창을 조작하지 않습니다. Perplexity 창을 앞으로 가져오는 것은 팝업이 닫힌 뒤, 그 옵션을 켠 경우뿐입니다.
 
 ## 직접 빌드
 
