@@ -99,7 +99,7 @@ class App:
         self.thread: threading.Thread | None = None
         self.tracker: monitor.Tracker | None = None
         self.root = tk.Tk()
-        self.root.geometry("520x600")
+        self.root.geometry("520x640")
         self.root.minsize(480, 560)
         self.status_var = tk.StringVar()
         self.hint_var = tk.StringVar()
@@ -107,6 +107,8 @@ class App:
         self.popup_var = tk.BooleanVar(value=bool(self.config.get("popup_enabled")))
         self.seconds_var = tk.StringVar(value=str(self._popup_seconds()))
         self.title_var = tk.BooleanVar(value=self.config.get("show_thread_title", True) is not False)
+        self.focus_var = tk.BooleanVar(value=bool(self.config.get("focus_on_close")))
+        self._last_hwnd = 0
         self.tray_var = tk.BooleanVar(value=bool(self.config.get("start_minimized")))
         self.autostart_var = tk.BooleanVar(value=autostart.is_enabled())
         self._tray = None
@@ -195,6 +197,10 @@ class App:
             outer, variable=self.title_var, command=lambda: self._save_flag("show_thread_title", self.title_var)
         )
         self.title_check.pack(anchor="w", pady=(0, 2))
+        self.focus_check = ttk.Checkbutton(
+            outer, variable=self.focus_var, command=lambda: self._save_flag("focus_on_close", self.focus_var)
+        )
+        self.focus_check.pack(anchor="w", pady=(0, 2))
         self.autostart_check = ttk.Checkbutton(outer, variable=self.autostart_var, command=self._save_autostart)
         self.autostart_check.pack(anchor="w", pady=(0, 2))
         self.tray_check = ttk.Checkbutton(outer, variable=self.tray_var, command=self._save_tray)
@@ -224,6 +230,7 @@ class App:
         self.popup_check.configure(text=i18n.text(lang, "popup_check"))
         self.seconds_label.configure(text=i18n.text(lang, "popup_seconds_label"))
         self.title_check.configure(text=i18n.text(lang, "title_check"))
+        self.focus_check.configure(text=i18n.text(lang, "focus_check"))
         self.autostart_check.configure(text=i18n.text(lang, "autostart_check"))
         self.tray_check.configure(text=i18n.text(lang, "tray_check"))
         self.hint_label.configure(font=body)
@@ -670,6 +677,8 @@ class App:
                 return
             result = tracker.update(obs, started)
             hwnd = (obs.get("window") or {}).get("hwnd")
+            if hwnd:
+                self._last_hwnd = int(hwnd)
             iconic = bool((obs.get("window") or {}).get("is_iconic"))
             if "generating" in result["events"] and hwnd:
                 show_title = self.config.get("show_thread_title", True) is not False
@@ -706,12 +715,14 @@ class App:
                     error = notify.play_wav(notify.resolve_sound_file(sound_file))
                     if popup:
                         try:
+                            focus = self._last_hwnd if self.config.get("focus_on_close") else 0
                             notify.open_popup(
                                 self.root,
                                 auto_close_ms=self._popup_seconds() * 1000,
                                 language=language,
                                 font_family=_font_family(language),
                                 thread_title=title,
+                                focus_hwnd=focus,
                             )
                         except tk.TclError:
                             error = error or "popup_failed"

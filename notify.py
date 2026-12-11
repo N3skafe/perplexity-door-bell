@@ -1,6 +1,6 @@
 """알림 소리와 팝업.
 
-Perplexity 창은 활성화하지 않는다. 팝업은 이 프로그램의 창이다.
+Perplexity 창은 팝업이 닫힌 뒤, 설정을 켠 경우에만 활성화한다.”
 """
 
 from __future__ import annotations
@@ -168,7 +168,22 @@ def apply_popup_language(root, language: str = "ko", font_family: str | None = N
         return
 
 
-def open_popup(root, auto_close_ms: int = 8000, language: str = "ko", font_family: str = "Segoe UI", thread_title: str = ""):
+def focus_window(hwnd: int) -> bool:
+    user32 = ctypes.windll.user32
+    hwnd = int(hwnd or 0)
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    # Windows blokuje SetForegroundWindow bez świeżego wejścia użytkownika
+    # (dotyczy zamknięcia po czasie). Naciśnięcie Alt to odblokowuje.
+    user32.keybd_event(0x12, 0, 0, 0)
+    user32.keybd_event(0x12, 0, 0x0002, 0)
+    user32.SetForegroundWindow(hwnd)
+    return int(user32.GetForegroundWindow() or 0) == hwnd
+
+
+def open_popup(root, auto_close_ms: int = 8000, language: str = "ko", font_family: str = "Segoe UI", thread_title: str = "", focus_hwnd: int = 0):
     """이 프로그램의 알림 창을 띄운다. 다른 앱의 창 번호는 받지 않는다."""
     import tkinter as tk
     from tkinter import ttk
@@ -201,6 +216,8 @@ def open_popup(root, auto_close_ms: int = 8000, language: str = "ko", font_famil
             win.destroy()
         except tk.TclError:
             pass
+        if focus_hwnd:
+            focus_window(focus_hwnd)
 
     button = ttk.Button(frame, command=close)
     button.grid(sticky="e")
