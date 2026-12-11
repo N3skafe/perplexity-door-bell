@@ -85,6 +85,16 @@ def save_alert_settings(
         temporary.replace(path)
 
 
+def save_setting(path: Path, key: str, value) -> None:
+    with ALERT_LOCK:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data[key] = value
+        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(text, encoding="utf-8", newline="\n")
+        temporary.replace(path)
+
+
 def refresh_alert_settings(path: Path, config: dict) -> None:
     with ALERT_LOCK:
         try:

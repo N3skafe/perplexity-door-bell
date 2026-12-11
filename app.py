@@ -17,8 +17,22 @@ import inspect_ui
 import monitor
 import notify
 import paths
+import autostart
+import tray
 
 _MUTEX = None
+TITLE_LIMIT = 80
+
+
+def _thread_title(hwnd: int) -> str:
+    try:
+        raw = inspect_ui._window_text(hwnd)
+    except Exception:
+        return ""
+    text = " ".join(str(raw or "").split())
+    if len(text) > TITLE_LIMIT:
+        text = text[: TITLE_LIMIT - 1].rstrip() + "…"
+    return text
 
 
 def already_running() -> bool:
@@ -85,12 +99,18 @@ class App:
         self.thread: threading.Thread | None = None
         self.tracker: monitor.Tracker | None = None
         self.root = tk.Tk()
-        self.root.geometry("520x470")
-        self.root.minsize(480, 430)
+        self.root.geometry("520x600")
+        self.root.minsize(480, 560)
         self.status_var = tk.StringVar()
         self.hint_var = tk.StringVar()
         self.sound_var = tk.StringVar(value=str(self.config.get("sound_file") or ""))
         self.popup_var = tk.BooleanVar(value=bool(self.config.get("popup_enabled")))
+        self.seconds_var = tk.StringVar(value=str(self._popup_seconds()))
+        self.title_var = tk.BooleanVar(value=self.config.get("show_thread_title", True) is not False)
+        self.tray_var = tk.BooleanVar(value=bool(self.config.get("start_minimized")))
+        self.autostart_var = tk.BooleanVar(value=autostart.is_enabled())
+        self._tray = None
+        self._thread_title = ""
         self.language_var = tk.StringVar(value=i18n.label_for(self.config.get("language")))
         self._status_key: str | None = None
         self._last_obs: dict | None = None
@@ -108,10 +128,12 @@ class App:
         # 표시 값이 바뀌는 순간 언어를 적용한다. 목록 클릭은 current()를 비워 둔 채
         # 글자만 바꿀 수 있어서, 인덱스를 나중에 다시 읽으면 한국어로 남는다.
         self.language_var.trace_add("write", self._on_language_var)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_button)
         self._schedule_drain()
         if auto_start:
             self.start()
+        if self.config.get("start_minimized"):
+            self._hide_to_tray()
 
     def _lang(self) -> str:
         return i18n.normalize(self.config.get("language"))
@@ -159,6 +181,24 @@ class App:
         self.preview_button.pack(side="left", padx=(8, 0))
         self.popup_check = ttk.Checkbutton(outer, variable=self.popup_var, command=self._save_popup)
         self.popup_check.pack(anchor="w", pady=(12, 8))
+        seconds_row = ttk.Frame(outer)
+        seconds_row.pack(anchor="w", pady=(0, 2))
+        self.seconds_label = ttk.Label(seconds_row)
+        self.seconds_label.pack(side="left")
+        self.seconds_box = ttk.Spinbox(
+            seconds_row, from_=0, to=3600, width=5, textvariable=self.seconds_var, command=self._save_seconds
+        )
+        self.seconds_box.pack(side="left", padx=(8, 0))
+        self.seconds_box.bind("<Return>", lambda _e: self._save_seconds())
+        self.seconds_box.bind("<FocusOut>", lambda _e: self._save_seconds())
+        self.title_check = ttk.Checkbutton(
+            outer, variable=self.title_var, command=lambda: self._save_flag("show_thread_title", self.title_var)
+        )
+        self.title_check.pack(anchor="w", pady=(0, 2))
+        self.autostart_check = ttk.Checkbutton(outer, variable=self.autostart_var, command=self._save_autostart)
+        self.autostart_check.pack(anchor="w", pady=(0, 2))
+        self.tray_check = ttk.Checkbutton(outer, variable=self.tray_var, command=self._save_tray)
+        self.tray_check.pack(anchor="w", pady=(0, 8))
         self.hint_label = ttk.Label(outer, textvariable=self.hint_var, wraplength=480)
         self.hint_label.pack(anchor="w")
         self._sync_buttons()
@@ -182,6 +222,10 @@ class App:
         self.browse_button.configure(text=i18n.text(lang, "browse"))
         self.preview_button.configure(text=i18n.text(lang, "preview"))
         self.popup_check.configure(text=i18n.text(lang, "popup_check"))
+        self.seconds_label.configure(text=i18n.text(lang, "popup_seconds_label"))
+        self.title_check.configure(text=i18n.text(lang, "title_check"))
+        self.autostart_check.configure(text=i18n.text(lang, "autostart_check"))
+        self.tray_check.configure(text=i18n.text(lang, "tray_check"))
         self.hint_label.configure(font=body)
         self.status_var.set(self._render_status())
         if not self._hint_key:
@@ -380,6 +424,9 @@ class App:
         self._sync_buttons()
 
     def close(self) -> None:
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
         self.stop_event.set()
         try:
             if self._drain_after is not None:
@@ -494,6 +541,86 @@ class App:
         self._write_settings(str(self.config.get("sound_file") or ""), bool(self.popup_var.get()), self._lang())
         self._set_hint("popup_on" if self.popup_var.get() else "popup_off")
 
+
+    def _popup_seconds(self) -> int:
+        try:
+            return max(0, min(3600, int(self.config.get("popup_seconds", 8))))
+        except (TypeError, ValueError):
+            return 8
+
+    def _save_seconds(self) -> None:
+        try:
+            value = max(0, min(3600, int(str(self.seconds_var.get()).strip())))
+        except ValueError:
+            self.seconds_var.set(str(self._popup_seconds()))
+            return
+        self.seconds_var.set(str(value))
+        if value == self._popup_seconds() and "popup_seconds" in self.config:
+            return
+        try:
+            monitor.save_setting(self.path, "popup_seconds", value)
+        except OSError:
+            self._set_hint("save_failed")
+            return
+        with monitor.ALERT_LOCK:
+            self.config["popup_seconds"] = value
+        self._set_hint("setting_saved")
+
+
+    def _save_flag(self, key: str, var: tk.BooleanVar) -> bool:
+        value = bool(var.get())
+        try:
+            monitor.save_setting(self.path, key, value)
+        except OSError:
+            var.set(not value)
+            self._set_hint("save_failed")
+            return False
+        with monitor.ALERT_LOCK:
+            self.config[key] = value
+        self._set_hint("setting_saved")
+        return True
+
+    def _save_autostart(self) -> None:
+        value = bool(self.autostart_var.get())
+        try:
+            autostart.set_enabled(value)
+        except OSError:
+            self.autostart_var.set(not value)
+            self._set_hint("autostart_failed")
+            return
+        self._set_hint("setting_saved")
+
+    def _save_tray(self) -> None:
+        if self.tray_var.get() and not tray.available():
+            self.tray_var.set(False)
+            self._set_hint("tray_missing")
+            return
+        self._save_flag("start_minimized", self.tray_var)
+
+    def _hide_to_tray(self) -> bool:
+        if self._tray is None:
+            if not tray.available():
+                self._set_hint("tray_missing")
+                return False
+            self._tray = tray.Tray(
+                on_show=lambda: self.queue.put(("tray", "show")),
+                on_quit=lambda: self.queue.put(("tray", "quit")),
+                label=lambda key: i18n.text(self._lang(), key),
+            )
+            self._tray.start()
+        self.root.withdraw()
+        return True
+
+    def _show_from_tray(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+
+    def _on_close_button(self) -> None:
+        if self.config.get("start_minimized") and self._hide_to_tray():
+            return
+        self.close()
+
+
     def _write_settings(self, sound_file: str, popup_enabled: bool, language: str | None = None) -> None:
         chosen = self._lang() if language is None else i18n.normalize(language)
         try:
@@ -518,7 +645,8 @@ class App:
             popup = bool(self.config.get("popup_enabled"))
             current = str(self.config.get("sound_file") or token)
             language = str(self.config.get("language") or "ko")
-        self.queue.put(("alert", current, popup, language))
+            title = self._thread_title if self.config.get("show_thread_title", True) is not False else ""
+        self.queue.put(("alert", current, popup, language, title))
 
     def _loop(self) -> None:
         if not inspect_ui.init_uia():
@@ -543,6 +671,9 @@ class App:
             result = tracker.update(obs, started)
             hwnd = (obs.get("window") or {}).get("hwnd")
             iconic = bool((obs.get("window") or {}).get("is_iconic"))
+            if "generating" in result["events"] and hwnd:
+                show_title = self.config.get("show_thread_title", True) is not False
+                self._thread_title = _thread_title(hwnd) if show_title else ""
             rebound = False
             if obs.get("status") == "ok" and not iconic:
                 if seen not in (None, hwnd) and hwnd:
@@ -571,14 +702,26 @@ class App:
                 elif kind == "pick":
                     self._open_pick_dialog(item[1])
                 elif kind == "alert":
-                    _token, sound_file, popup, language = item
+                    _token, sound_file, popup, language, title = item
                     error = notify.play_wav(notify.resolve_sound_file(sound_file))
                     if popup:
                         try:
-                            notify.open_popup(self.root, language=language, font_family=_font_family(language))
+                            notify.open_popup(
+                                self.root,
+                                auto_close_ms=self._popup_seconds() * 1000,
+                                language=language,
+                                font_family=_font_family(language),
+                                thread_title=title,
+                            )
                         except tk.TclError:
                             error = error or "popup_failed"
                     self._set_hint(error or "alert_sent")
+                elif kind == "tray":
+                    if item[1] == "show":
+                        self._show_from_tray()
+                    else:
+                        self.close()
+                        return
         except queue.Empty:
             pass
         self._schedule_drain()

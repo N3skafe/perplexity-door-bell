@@ -3,7 +3,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [("config.json", "."), ("sounds/done.wav", "sounds")]
 binaries = []
-hiddenimports = ["i18n", "paths", "notify", "monitor", "inspect_ui"]
+hiddenimports = ["i18n", "paths", "notify", "monitor", "inspect_ui", "autostart", "tray", "pystray._win32"]
 
 for package in ("comtypes", "pywinauto"):
     package_datas, package_binaries, package_hidden = collect_all(package)

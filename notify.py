@@ -159,13 +159,16 @@ def apply_popup_language(root, language: str = "ko", font_family: str | None = N
         family = font_family or "Segoe UI"
         win.title(i18n.text(lang, "popup_title"))
         parts["message"].configure(text=i18n.text(lang, "popup_message"), font=(family, 14, "bold"))
+        title = getattr(win, "_doorbell_thread", "")
+        if title:
+            parts["thread"].configure(text=i18n.text(lang, "popup_thread", title=title), font=(family, 10, "bold"))
         parts["detail"].configure(text=i18n.text(lang, "popup_detail"), font=(family, 10))
         parts["close"].configure(text=i18n.text(lang, "popup_close"))
     except tk.TclError:
         return
 
 
-def open_popup(root, auto_close_ms: int = 8000, language: str = "ko", font_family: str = "Segoe UI"):
+def open_popup(root, auto_close_ms: int = 8000, language: str = "ko", font_family: str = "Segoe UI", thread_title: str = ""):
     """이 프로그램의 알림 창을 띄운다. 다른 앱의 창 번호는 받지 않는다."""
     import tkinter as tk
     from tkinter import ttk
@@ -185,6 +188,9 @@ def open_popup(root, auto_close_ms: int = 8000, language: str = "ko", font_famil
     frame.grid(sticky="nsew")
     message = ttk.Label(frame)
     message.grid(sticky="w")
+    thread = ttk.Label(frame, wraplength=300)
+    if thread_title:
+        thread.grid(sticky="w", pady=(6, 0))
     detail = ttk.Label(frame, wraplength=300)
     detail.grid(sticky="w", pady=(8, 14))
 
@@ -198,7 +204,8 @@ def open_popup(root, auto_close_ms: int = 8000, language: str = "ko", font_famil
 
     button = ttk.Button(frame, command=close)
     button.grid(sticky="e")
-    win._doorbell_popup_parts = {"message": message, "detail": detail, "close": button}
+    win._doorbell_thread = thread_title
+    win._doorbell_popup_parts = {"message": message, "thread": thread, "detail": detail, "close": button}
     win.protocol("WM_DELETE_WINDOW", close)
     win.bind("<Escape>", lambda _event: close())
     win.bind("<Return>", lambda _event: close())
