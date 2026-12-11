@@ -102,6 +102,7 @@ class App:
         self._queued_language: str | None = None
         self._in_language_commit = False
         self._drain_after: str | None = None
+        self._picking = False
         self._build()
         self._apply_language()
         # 표시 값이 바뀌는 순간 언어를 적용한다. 목록 클릭은 current()를 비워 둔 채
@@ -145,6 +146,8 @@ class App:
         self.start_button.pack(side="left")
         self.stop_button = ttk.Button(buttons, command=self.stop)
         self.stop_button.pack(side="left", padx=(8, 0))
+        self.pick_button = ttk.Button(buttons, command=self.pick_window)
+        self.pick_button.pack(side="left", padx=(8, 0))
         self.sound_heading = ttk.Label(outer)
         self.sound_heading.pack(anchor="w")
         ttk.Label(outer, textvariable=self.sound_var, wraplength=480).pack(anchor="w", pady=(2, 6))
@@ -175,6 +178,7 @@ class App:
         self.sound_heading.configure(text=i18n.text(lang, "sound_heading"), font=heading)
         self.start_button.configure(text=i18n.text(lang, "start"))
         self.stop_button.configure(text=i18n.text(lang, "stop"))
+        self.pick_button.configure(text=i18n.text(lang, "pick_window"))
         self.browse_button.configure(text=i18n.text(lang, "browse"))
         self.preview_button.configure(text=i18n.text(lang, "preview"))
         self.popup_check.configure(text=i18n.text(lang, "popup_check"))
@@ -413,6 +417,75 @@ class App:
         self.sound_var.set(stored)
         self._set_hint("sound_saved")
 
+    def pick_window(self) -> None:
+        """Perplexity 창 목록을 다른 스레드에서 읽고, 결과가 오면 선택 창을 연다."""
+        if self._picking:
+            return
+        self._picking = True
+        self._set_hint("pick_busy")
+        config = dict(self.config)
+
+        def work() -> None:
+            rows: list[dict] = []
+            try:
+                if inspect_ui.init_uia():
+                    rows = monitor.candidate_windows(config)
+            except Exception:
+                rows = []
+            self.queue.put(("pick", rows))
+
+        threading.Thread(target=work, name="doorbell-pick", daemon=True).start()
+
+    def _open_pick_dialog(self, rows: list[dict]) -> None:
+        self._picking = False
+        lang = self._lang()
+        if not rows:
+            self._set_hint("pick_none")
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title(i18n.text(lang, "pick_dialog_title"))
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.grid(sticky="nsew")
+        listbox = tk.Listbox(frame, width=56, height=min(max(len(rows), 3), 10), exportselection=False)
+        listbox.grid(sticky="nsew")
+        pinned = (self.config.get("pinned") or {}).get("hwnd")
+        for index, row in enumerate(rows):
+            title = row["title"] or i18n.text(lang, "pick_untitled")
+            listbox.insert("end", f"{title}  ·  {row['hwnd_hex']}  ·  PID {row['pid']}")
+            if row["hwnd"] == pinned:
+                listbox.selection_set(index)
+
+        def choose() -> None:
+            selection = listbox.curselection()
+            if len(selection) != 1:
+                return
+            self._apply_pinned(rows[selection[0]]["hwnd"])
+            dialog.destroy()
+
+        def automatic() -> None:
+            self._apply_pinned(None)
+            dialog.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(sticky="e", pady=(10, 0))
+        ttk.Button(buttons, text=i18n.text(lang, "pick_choose"), command=choose).pack(side="left")
+        ttk.Button(buttons, text=i18n.text(lang, "pick_auto"), command=automatic).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text=i18n.text(lang, "popup_close"), command=dialog.destroy).pack(side="left", padx=(8, 0))
+        listbox.bind("<Double-Button-1>", lambda _event: choose())
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+
+    def _apply_pinned(self, hwnd: int | None) -> None:
+        with monitor.ALERT_LOCK:
+            if hwnd is None:
+                self.config.pop("pinned", None)
+                pinned = None
+            else:
+                pinned = {"hwnd": int(hwnd), "pid": monitor.pid_of(int(hwnd))}
+                self.config["pinned"] = pinned
+        self._set_hint("pick_saved" if pinned else "pick_cleared")
+
     def preview(self) -> None:
         error = notify.play_wav(notify.resolve_sound_file(str(self.config.get("sound_file") or "")))
         self._set_hint(error or "preview_ok")
@@ -460,7 +533,8 @@ class App:
                     monitor.refresh_alert_settings(self.path, self.config)
                     if self._unsaved_language:
                         self.config["language"] = self._unsaved_language
-                obs, cached = monitor.follow_window(self.config, None, cached, monitor.select_window)
+                pinned = monitor.pinned_hwnd(self.config)
+                obs, _ = monitor.follow_window(self.config, pinned, None, monitor.select_window)
             except Exception:
                 obs = {"status": "read_failed", "buttons": [], "window": {}}
             tracker = self.tracker
@@ -494,6 +568,8 @@ class App:
                     self._show_observation(obs, result, bool(rebound))
                 elif kind == "status_key":
                     self._show_status_key(str(item[1]))
+                elif kind == "pick":
+                    self._open_pick_dialog(item[1])
                 elif kind == "alert":
                     _token, sound_file, popup, language = item
                     error = notify.play_wav(notify.resolve_sound_file(sound_file))
@@ -661,7 +737,7 @@ def language_switch_self_test() -> int:
             check(f"{code}-file", saved.get("language"), code)
             check(f"{code}-sound", saved.get("sound_file"), "sounds/done.wav")
             check(f"{code}-popup-flag", saved.get("popup_enabled"), True)
-            check(f"{code}-window", (saved.get("window") or {}).get("title"), "Perplexity")
+            check(f"{code}-window", (saved.get("window") or {}).get("process_exe"), "Perplexity.exe")
             if same_popup is not None:
                 check(f"{code}-popup-alive", bool(same_popup.winfo_exists()), True)
                 check(f"{code}-popup-title", same_popup.title(), i18n.text(code, "popup_title"))

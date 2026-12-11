@@ -7,9 +7,10 @@
 
 from __future__ import annotations
 
+import sys
+sys.coinit_flags = 2  # COINIT_APARTMENTTHREADED
 import argparse
 import json
-import sys
 import threading
 import time
 from pathlib import Path
@@ -34,7 +35,6 @@ def load_config(path: Path) -> dict:
     required = [
         window.get("process_exe"),
         window.get("class_name"),
-        window.get("title"),
         anchor.get("control_type"),
         anchor.get("automation_id"),
         idle.get("control_type"),
@@ -133,14 +133,15 @@ def _matches_idle(obs: dict, config: dict) -> bool:
 
 
 def _is_generating(obs: dict, config: dict) -> bool:
+    suffix = str(config.get("generating_suffix") or "")
     names = set(config.get("generating_names") or [])
-    if not names:
+    if not names and not suffix:
         return False
     return any(
         not button.get("name_omitted")
         and not button.get("name_unreadable")
         and button.get("offscreen") is False
-        and button.get("name") in names
+        and ((suffix and (button.get("name") or "").endswith(suffix)) or button.get("name") in names)
         for button in obs.get("buttons") or []
     )
 
@@ -287,12 +288,9 @@ def play_sound(token: str) -> None:
 
 def _window_matches(row: dict, config: dict) -> bool:
     window = config["window"]
-    if row.get("title_omitted"):
-        return False
     return (
         row.get("process_exe") == window["process_exe"]
         and row.get("class_name") == window["class_name"]
-        and row.get("title") == window["title"]
     )
 
 
@@ -410,6 +408,33 @@ def _read_button(element, name_limit: int) -> dict | None:
         "offscreen": offscreen,
     }
 
+def _read_suffix_buttons(root, base: dict, suffix: str) -> dict:
+    from pywinauto.uia_defines import IUIA
+
+    iuia = IUIA()
+    type_id = _control_type_id("Button")
+    try:
+        condition = iuia.iuia.CreatePropertyCondition(
+            iuia.UIA_dll.UIA_ControlTypePropertyId, type_id
+        )
+    except Exception:
+        base["status"] = "read_failed"
+        return base
+    elements = _find_descendants(root, condition)
+    if elements is None:
+        base["status"] = "read_failed"
+        return base
+    buttons = []
+    for element in elements:
+        button = _read_button(element, 80)
+        if button is None or button.get("offscreen") is not False:
+            continue
+        if button.get("name_omitted") or not str(button.get("name") or "").endswith(suffix):
+            continue
+        buttons.append(button)
+    base["status"] = "ok"
+    base["buttons"] = buttons
+    return base
 
 def _read_stop_buttons(root, base: dict, names: list[str]) -> dict:
     from pywinauto.uia_defines import IUIA
@@ -599,6 +624,10 @@ def read_composer(hwnd: int, config: dict) -> dict:
         base["status"] = "anchor_missing"
         return base
 
+    suffix = str(config.get("generating_suffix") or "")
+    if suffix:
+        return _read_suffix_buttons(root, base, suffix)
+
     generating_names = [str(name) for name in (config.get("generating_names") or []) if str(name)]
     if generating_names:
         return _read_stop_buttons(root, base, generating_names)
@@ -669,9 +698,52 @@ def _process_matches(hwnd: int, config: dict) -> bool:
     if not inspect_ui.user32.IsWindow(hwnd):
         return False
     pid = inspect_ui._process_id(hwnd)
+    pinned_pid = (config.get("pinned") or {}).get("pid")
+    if pinned_pid is not None and pid != pinned_pid:
+        return False
     exe = inspect_ui._process_exe(pid, {})
     return exe == config["window"]["process_exe"]
 
+
+def pid_of(hwnd: int) -> int:
+    inspect_ui.init_win32()
+    return int(inspect_ui._process_id(hwnd))
+
+
+def pinned_hwnd(config: dict) -> int | None:
+    """고른 창이 아직 같은 프로세스의 창이면 그 hwnd를 돌려준다. 아니면 None."""
+    pinned = config.get("pinned") or {}
+    hwnd = pinned.get("hwnd")
+    pid = pinned.get("pid")
+    if not isinstance(hwnd, int) or not isinstance(pid, int):
+        return None
+    try:
+        return hwnd if _process_matches(hwnd, config) else None
+    except Exception:
+        return None
+
+
+def candidate_windows(config: dict) -> list[dict]:
+    """프로세스와 창 종류가 맞고 입력란을 읽을 수 있는 창만 돌려준다. 제목은 보기용이다."""
+    rows = [row for row in inspect_ui.list_windows() if _window_matches(row, config)]
+    found = []
+    for row in rows:
+        probe = {**config, "pinned": None}
+        if read_composer(row["hwnd"], probe).get("status") != "ok":
+            continue
+        found.append(
+            {
+                "hwnd": row["hwnd"],
+                "hwnd_hex": row.get("hwnd_hex") or f"0x{row['hwnd']:08X}",
+                "pid": row.get("pid") or pid_of(row["hwnd"]),
+                "title": "" if row.get("title_omitted") else str(row.get("title") or ""),
+            }
+        )
+    return found
+
+
+def _window_shown(row: dict) -> bool:
+    return bool(row.get("is_win32_visible") or row.get("is_iconic"))
 
 def select_window(config: dict, hwnd: int | None = None) -> dict:
     if hwnd is not None:
@@ -685,7 +757,11 @@ def select_window(config: dict, hwnd: int | None = None) -> dict:
         obs = read_composer(hwnd, config)
         obs["match_count"] = 1 if obs["status"] == "ok" else 0
         return obs
-    rows = [row for row in inspect_ui.list_windows() if _window_matches(row, config)]
+    rows = [
+        row
+        for row in inspect_ui.list_windows()
+        if _window_matches(row, config) and _window_shown(row)
+    ]
     if not rows:
         return {"status": "window_missing", "buttons": [], "window": {}, "match_count": 0}
     matches = []
@@ -705,12 +781,17 @@ def select_window(config: dict, hwnd: int | None = None) -> dict:
         matches[0]["match_count"] = 1
         return matches[0]
     if len(matches) > 1:
-        return {
-            "status": "ambiguous_window",
-            "buttons": [],
-            "window": {},
-            "match_count": len(matches),
-        }
+        busy = [obs for obs in matches if _is_generating(obs, config)]
+        pool = busy or matches
+        pick = sorted(
+            pool,
+            key=lambda obs: (
+                not (obs.get("window") or {}).get("is_foreground"),
+                (obs.get("window") or {}).get("hwnd") or 0,
+            ),
+        )[0]
+        pick["match_count"] = len(matches)
+        return pick
     status = failures[0]["status"] if failures else "window_missing"
     return {
         "status": status,
@@ -844,7 +925,7 @@ def cmd_once(config: dict, hwnd: int | None) -> int:
 def cmd_run(config: dict, hwnd: int | None, max_seconds: float | None, config_path: Path | None = None) -> int:
     print("읽기 전용 감시. 클릭, 키 입력, 창 활성화를 하지 않는다.")
     print("입력란의 글과 답변 본문은 읽지 않는다. 생성 중으로 관측한 버튼이 화면에 있는지만 본다.")
-    print("앱을 끄면 알리지 않는다. 다시 켜지면 프로세스, 창 종류, 제목, 입력란으로 새 창을 찾는다.")
+    print("앱을 끄면 알리지 않는다. 다시 켜지면 프로세스, 창 종류, 입력란으로 새 창을 찾는다.")
     if will_play_sound(config):
         print("그 버튼이 보였다가 재확인 시간 동안 사라지면 저장한 소리를 한 번 재생한다. 취소와 오류로 멈춘 경우도 포함한다.")
         if config.get("popup_enabled"):
@@ -1160,7 +1241,7 @@ def self_test() -> int:
 
     wav_error = notify.validate_wav(Path("not-a-sound.txt"))
     check("reject-non-wav", wav_error == "not_wav")
-    for lang in ("ko", "en", "zh", "ja"):
+    for lang in ("ko", "en", "zh", "ja", "pl"):
         for key in i18n.STRINGS["ko"]:
             check(f"i18n-{lang}-{key}", key in i18n.STRINGS[lang] and bool(i18n.text(lang, key)))
     check("i18n-default-korean", i18n.normalize("nope") == "ko" and i18n.normalize(None) == "ko")
@@ -1174,6 +1255,14 @@ def self_test() -> int:
     check("anchor-class-ambiguous", _pick_anchor_source(0, 2) == "ambiguous")
     check("anchor-both-missing", _pick_anchor_source(0, 0) == "missing")
     check("anchor-no-class-fallback", _pick_anchor_source(0, None) == "missing")
+    window_row = {"process_exe": "Perplexity.exe", "class_name": "Chrome_WidgetWin_1"}
+    window_cfg = {"window": dict(window_row)}
+    check("match-ignores-title", _window_matches({**window_row, "title": "other thread"}, window_cfg))
+    check("match-ignores-omitted-title", _window_matches({**window_row, "title": "", "title_omitted": True}, window_cfg))
+    check("match-rejects-class", not _window_matches({**window_row, "class_name": "Other"}, window_cfg))
+    check("match-rejects-exe", not _window_matches({**window_row, "process_exe": "x.exe"}, window_cfg))
+    check("pinned-absent-is-none", pinned_hwnd({"window": dict(window_row)}) is None)
+    check("pinned-bad-types-is-none", pinned_hwnd({"window": dict(window_row), "pinned": {"hwnd": "1", "pid": 2}}) is None)
     check("real-config-has-anchor", real["anchor"]["automation_id"] == "ask-input")
     check("real-config-class-token", real["anchor"]["class_contains"] == "composer-editable")
     check("app-version", paths.APP_VERSION == "1.1.3")
